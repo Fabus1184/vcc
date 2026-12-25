@@ -32,6 +32,7 @@ const HELP: &str = "usage: vcc [options] file...
   -v            show the errors that are sent back to the model
   --prompts     show what the model would be asked, without asking it
   --low         show the low-level C it gets to read
+  --yolo        no proofreading: cheaper, faster, wronger
   --cache       reuse functions accepted in earlier --cache builds, and keep new ones
   --chat        show the exact conversation with the model
   --model ID    OpenRouter model (or $VCC_MODEL)
@@ -58,6 +59,7 @@ struct Opts {
     prompts: bool,
     low: bool,
     cache: bool,
+    yolo: bool,
     test: Option<String>,
     model: String,
     effort: String,
@@ -81,6 +83,7 @@ fn parse_args() -> Res<Option<Opts>> {
             "--chat" => o.chat = true,
             "--prompts" => o.prompts = true,
             "--low" => o.low = true,
+            "--yolo" => o.yolo = true,
             "--cache" => o.cache = true,
             "--test" => o.test = Some(value("")?),
             "--model" => o.model = value("")?,
@@ -195,7 +198,7 @@ fn build(o: &Opts, units: &mut Vec<Unit>, jobs: &mut Vec<Job>) -> Res<()> {
                 usage: Default::default(),
                 cut_off: false,
             };
-            jobs.push(Job::new(f, task, chat, o.verbose));
+            jobs.push(Job::new(f, task, chat, o.verbose, !o.yolo));
         }
         units.push(Unit { file: f.clone(), data: module.data, jobs: first..jobs.len() });
     }

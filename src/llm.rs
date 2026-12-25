@@ -93,6 +93,11 @@ pub struct Chat {
 }
 
 impl Chat {
+    /// A new conversation with the same model.
+    pub fn fresh(&self) -> Chat {
+        Chat { model: self.model.clone(), effort: self.effort.clone(), key: self.key.clone(), messages: vec![], thoughts: vec![], usage: Usage::default(), cut_off: false }
+    }
+
     pub fn say(&mut self, role: &str, text: &str) {
         self.messages.push(json!({"role": role, "content": text}));
     }

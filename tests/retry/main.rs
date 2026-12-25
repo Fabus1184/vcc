@@ -54,6 +54,7 @@ fn vcc_on(source: &str, name: &str, args: &[&str], replies: &[&str]) -> Run {
     });
     let o = Command::new(env!("CARGO_BIN_EXE_vcc"))
         .args(["main.c", "-o", "prog"])
+        .args((!name.starts_with("proofread")).then_some("--yolo"))
         .args(args)
         .current_dir(&dir)
         .env("VCC_API", url)
@@ -84,6 +85,20 @@ fn assembler_errors_go_back() {
     assert!(r.asked[1].contains("unknown instruction `frob'"));
     assert_eq!(r.asked.len(), 2);
     assert!(r.stderr.contains("for $0.50") && r.stderr.contains("2 model calls") && !r.stderr.contains('\x1b'), "{}", r.stderr);
+}
+
+#[test]
+fn proofreads() {
+    let r = vcc("proofread", &[], &[&returns(1), "line 1: returns 1, not 0", &returns(0), "Correct."]);
+    assert!(r.ok && r.asked.len() == 4, "{}", r.stderr);
+    assert!(r.asked[1].contains("Proofread") && r.asked[1].contains("movl $1"));
+    assert!(r.asked[2].contains("returns 1, not 0") && !r.asked[3].contains("returns 1, not 0"));
+    assert!(r.stderr.contains("4 model calls"), "{}", r.stderr);
+    assert!(Command::new(r.dir.join("prog")).status().unwrap().success());
+    // Broken corrections do not replace code that only a proofreader doubts.
+    let bad = ".Lbody: frob\n";
+    let r = vcc("proofread-stubborn", &[], &[&returns(0), "wrong", bad, bad, bad]);
+    assert!(r.ok && r.asked.len() == 5, "{}", r.stderr);
 }
 
 #[test]
@@ -205,7 +220,7 @@ fn remembers_functions() {
     let r = vcc("cache", &["--cache"], &[&returns(3)]);
     assert!(r.ok, "{}", r.stderr);
     let again = |args: &[&str]| {
-        let o = Command::new(env!("CARGO_BIN_EXE_vcc")).args(["main.c", "-o", "prog2"]).args(args).current_dir(&r.dir).env("VCC_API", "http://127.0.0.1:1/").env("VCC_PATIENCE", "0").env("VCC_HOME", &r.dir).env_remove("OPENROUTER_API_KEY").output().unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_vcc")).args(["main.c", "-o", "prog2", "--yolo"]).args(args).current_dir(&r.dir).env("VCC_API", "http://127.0.0.1:1/").env("VCC_PATIENCE", "0").env("VCC_HOME", &r.dir).env_remove("OPENROUTER_API_KEY").output().unwrap();
         (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
     };
     let (ok, err) = again(&["--cache"]);
