@@ -29,17 +29,17 @@ pub struct Job {
     /// Why the model thinks the C source itself fails the test.
     pub blames_source: Option<String>,
     pub verbose: bool,
-    /// Whether to have the code proofread.
-    pub proofread: bool,
+    /// The model that proofreads the code, if any.
+    pub proofreader: Option<String>,
 }
 
 const PROOFREAD: &str = "Go through the C statement by statement and compare: is every statement there, are all loads and offsets right, is every register still valid where it is used, are widths, signs and conditions right? Harmless differences are fine. If the program behaves exactly as the C says, answer with the single word: correct\nOtherwise describe each mistake in one line, with the instruction that is wrong.";
 
 impl Job {
-    pub fn new(file: &str, task: Task, mut chat: Chat, verbose: bool, proofread: bool) -> Job {
+    pub fn new(file: &str, task: Task, mut chat: Chat, verbose: bool, proofreader: Option<String>) -> Job {
         chat.say("system", llm::SYSTEM);
         chat.say("user", &task.prompt);
-        Job { file: file.into(), task, chat, asm: String::new(), reply: String::new(), cached: false, blames_source: None, verbose, proofread }
+        Job { file: file.into(), task, chat, asm: String::new(), reply: String::new(), cached: false, blames_source: None, verbose, proofreader }
     }
 
     fn fail<T>(&self, m: &str) -> Res<T> {
@@ -97,7 +97,7 @@ impl Job {
                     self.cached = false;
                     (self.reply, self.asm) = (reply, asm);
                     // After --test the test decides.
-                    let mistakes = if self.proofread && !may_keep && tries < RETRIES { self.mistakes() } else { None };
+                    let mistakes = if self.proofreader.is_some() && !may_keep && tries < RETRIES { self.mistakes() } else { None };
                     let Some(m) = mistakes else { return Ok(()) };
                     info!(remarks = m.lines().count(), "the proofreader objects");
                     self.complain(&format!("A proofreader compared your code with the C and says:\n{m}\n\nAnswer with your complete corrected code, or with your code as it was where the proofreader is wrong."));
@@ -119,7 +119,7 @@ impl Job {
 
     /// What a second look finds wrong, by a model that does not know who wrote it.
     fn mistakes(&mut self) -> Option<String> {
-        let mut chat = self.chat.fresh();
+        let mut chat = self.chat.fresh(self.proofreader.as_ref()?).ok()?;
         chat.say("system", llm::SYSTEM);
         chat.say("user", &format!("{}\n\nProofread this translation of the function above:\n\n{}\n{PROOFREAD}", self.task.prompt, with_label(strip_fence(&self.reply))));
         // Without an answer the code counts as good: the assembler took it.
@@ -204,7 +204,7 @@ impl Job {
     // ----- cache
 
     fn key(&self) -> Value {
-        json!({"model": self.chat.model, "effort": self.chat.effort, "system": llm::SYSTEM, "prompt": self.task.prompt, "proofread": self.proofread})
+        json!({"model": self.chat.model, "effort": self.chat.effort, "system": llm::SYSTEM, "prompt": self.task.prompt, "proofread": self.proofreader})
     }
 
     fn path(&self) -> PathBuf {

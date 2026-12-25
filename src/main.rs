@@ -37,6 +37,8 @@ const HELP: &str = "usage: vcc [options] file...
   --cache       reuse functions accepted in earlier --cache builds, and keep new ones
   --chat        show the exact conversation with the model
   --model ID    OpenRouter model, or claude-... from Anthropic (or $VCC_MODEL)
+  --proofreader ID
+                another model for proofreading (or $VCC_PROOFREADER)
   --effort E    how hard the model thinks: none, low (default), medium, high
   --json        report on stdout as JSON, for other tools
   -O LEVEL      passed on to the model: -O0 (default), -O1, -O2, -O3, -Os, ...
@@ -62,6 +64,7 @@ struct Opts {
     low: bool,
     cache: bool,
     yolo: bool,
+    proofreader: Option<String>,
     test: Option<String>,
     model: String,
     effort: String,
@@ -70,7 +73,7 @@ struct Opts {
 }
 
 fn parse_args() -> Res<Option<Opts>> {
-    let mut o = Opts { model: std::env::var("VCC_MODEL").unwrap_or(llm::MODEL.into()), effort: "low".into(), level: "-O0".into(), ..Default::default() };
+    let mut o = Opts { proofreader: std::env::var("VCC_PROOFREADER").ok().filter(|m| !m.is_empty()), model: std::env::var("VCC_MODEL").unwrap_or(llm::MODEL.into()), effort: "low".into(), level: "-O0".into(), ..Default::default() };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = |joined: &str| if joined.is_empty() { args.next().ok_or(format!("{a} needs a value")) } else { Ok(joined.to_string()) };
@@ -86,6 +89,7 @@ fn parse_args() -> Res<Option<Opts>> {
             "--prompts" => o.prompts = true,
             "--low" => o.low = true,
             "--yolo" => o.yolo = true,
+            "--proofreader" => o.proofreader = Some(value("")?),
             "--cache" => o.cache = true,
             "--test" => o.test = Some(value("")?),
             "--model" => o.model = value("")?,
@@ -179,6 +183,7 @@ fn build(o: &Opts, units: &mut Vec<Unit>, jobs: &mut Vec<Job>) -> Res<()> {
             continue;
         }
         let tokens = pp.tokens.len();
+        let proofreader = (!o.yolo).then(|| o.proofreader.clone().unwrap_or(o.model.clone()));
         let module = cc::compile(pp.tokens)?;
         debug!(file = f, tokens, functions = module.funcs.len(), "type-checked");
         if o.low {
@@ -196,13 +201,13 @@ fn build(o: &Opts, units: &mut Vec<Unit>, jobs: &mut Vec<Job>) -> Res<()> {
             let chat = llm::Chat {
                 model: o.model.clone(),
                 effort: o.effort.clone(),
-                key: llm::api_key(&o.model)?,
+                key: llm::api_key(&o.model).and_then(|k| proofreader.as_deref().map_or(Ok(k.clone()), |p| llm::api_key(p).map(|_| k)))?,
                 messages: vec![],
                 thoughts: vec![],
                 usage: Default::default(),
                 budget: llm::budget(task.lines),
             };
-            jobs.push(Job::new(f, task, chat, o.verbose, !o.yolo));
+            jobs.push(Job::new(f, task, chat, o.verbose, proofreader.clone()));
         }
         units.push(Unit { file: f.clone(), data: module.data, jobs: first..jobs.len() });
     }
@@ -309,7 +314,7 @@ fn main() -> ExitCode {
     let start = std::time::Instant::now();
     let (mut units, mut jobs) = (vec![], vec![]);
     let _build = info_span!("build").entered();
-    info!(files = o.files.len(), model = o.model, effort = o.effort, level = o.level, proofread = !o.yolo, cache = o.cache, "started");
+    info!(files = o.files.len(), model = o.model, effort = o.effort, level = o.level, proofreader = if o.yolo { "nobody" } else { o.proofreader.as_deref().unwrap_or(&o.model) }, cache = o.cache, "started");
     let result = build(&o, &mut units, &mut jobs);
     if o.chat {
         jobs.iter().for_each(|j| ui::say(&ui::headings(&format!("===== {}: {} =====\n{}", j.file, j.task.name, j.chat.transcript()), ui::err)));

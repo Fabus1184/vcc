@@ -66,7 +66,7 @@ Surprisingly often. Every build is one `vcc` call with `claude-haiku-5-5`, no ch
 | [`chess`](tests/chess.c): move generator | 13 | 8/10 | $0.029 | 40 s | |
 | [`lisp`](tests/lisp.c): interpreter with closures | 31 | 10/10 | $0.036 | 37 s | |
 | [cJSON](https://github.com/DaveGamble/cJSON), unmodified | 114 | 4/5 | $0.16 | 130 s | 🐛 crashes |
-| [Lua 5.4](https://www.lua.org), unmodified | 1,055 | 0/1 | $1.78 | 15 min | 🐛 starts, then trips over the syntax |
+| [Lua 5.4](https://www.lua.org), unmodified | 1,055 | 0/1 | $1.68 | 15 min | 🐛 crashes |
 
 The prompt was improved on these programs, so your own code may do worse. Do not ship this.
 
@@ -89,6 +89,8 @@ usage: vcc [options] file...
   --cache       reuse functions accepted in earlier --cache builds, and keep new ones
   --chat        show the exact conversation with the model
   --model ID    OpenRouter model, or claude-... from Anthropic (or $VCC_MODEL)
+  --proofreader ID
+                another model for proofreading (or $VCC_PROOFREADER)
   --effort E    how hard the model thinks: none, low (default), medium, high
   --json        report on stdout as JSON, for other tools
   -O LEVEL      passed on to the model: -O0 (default), -O1, -O2, -O3, -Os, ...

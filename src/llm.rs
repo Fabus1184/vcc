@@ -113,7 +113,7 @@ pub fn load_dotenv() {
         let Some((name, value)) = l.strip_prefix("export ").unwrap_or(l).split_once('=') else { continue };
         let (name, value) = (name.trim(), value.trim());
         let bare = ['"', '\''].iter().find_map(|&q| value.strip_prefix(q)?.strip_suffix(q)).unwrap_or(value);
-        if ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "VCC_MODEL", "VCC_LOG"].contains(&name) && std::env::var_os(name).is_none() {
+        if ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "VCC_MODEL", "VCC_PROOFREADER", "VCC_LOG"].contains(&name) && std::env::var_os(name).is_none() {
             std::env::set_var(name, bare);
         }
     }
@@ -288,9 +288,9 @@ pub struct Chat {
 }
 
 impl Chat {
-    /// A new conversation with the same model.
-    pub fn fresh(&self) -> Chat {
-        Chat { model: self.model.clone(), effort: self.effort.clone(), key: self.key.clone(), messages: vec![], thoughts: vec![], usage: Usage::default(), budget: self.budget }
+    /// A new conversation, perhaps with another model.
+    pub fn fresh(&self, model: &str) -> Res<Chat> {
+        Ok(Chat { model: model.into(), effort: self.effort.clone(), key: api_key(model)?, messages: vec![], thoughts: vec![], usage: Usage::default(), budget: self.budget })
     }
 
     pub fn say(&mut self, role: &str, text: &str) {

@@ -74,6 +74,7 @@ fn vcc_with(source: &str, name: &str, args: &[&str], replies: &[&str], env: &[(&
         .env("VCC_PATIENCE", "1")
         .env("SECRET", "hunter2")
         .env_remove("VCC_LOG")
+        .env_remove("VCC_PROOFREADER")
         .envs(env.iter().copied())
         .env_remove("OPENROUTER_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
@@ -127,6 +128,18 @@ fn proofreads() {
     let bad = ".Lbody: frob\n";
     let r = vcc("proofread-stubborn", &[], &[&returns(0), "wrong", bad, bad, bad]);
     assert!(r.ok && r.asked.len() == 5, "{}", r.stderr);
+}
+
+#[test]
+fn lets_another_model_proofread() {
+    let r = vcc("proofread-other", &["--proofreader", "claude-sonnet-5-6"], &[&returns(1), "line 1: returns 1, not 0", &returns(0), "correct"]);
+    assert!(r.ok && r.asked.len() == 4, "{}", r.stderr);
+    let models: Vec<bool> = r.asked.iter().map(|a| serde_json::from_str::<serde_json::Value>(a).unwrap()["model"] == "claude-sonnet-5-6").collect();
+    assert_eq!(models, [false, true, false, true]);
+    // Twice 0.25 and twice 10,000 tokens in and 2,000 out.
+    assert!(r.stderr.contains("for $0.58"), "{}", r.stderr);
+    let r = vcc("proofread-unknown", &["--proofreader", "claude-nope"], &[]);
+    assert!(!r.ok && r.stderr.contains("no price known for claude-nope"), "{}", r.stderr);
 }
 
 #[test]
