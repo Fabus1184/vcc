@@ -138,6 +138,42 @@ fn waits_when_the_api_is_busy() {
     assert!(r.ok && r.asked.len() == 2 && r.stderr.contains("1 model call "), "{}", r.stderr);
 }
 
+/// Answers in pieces, from both kinds of API; broken and silent ones are asked for again.
+#[test]
+fn streams() {
+    let openrouter = ": PROCESSING\n\ndata: {\"choices\":[{\"delta\":{\"reasoning\":\"Hmm.\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"xorl %eax, \"}}]}\n\n";
+    let rest = "data: {\"choices\":[{\"delta\":{\"content\":\"%eax\\n jmp .Lreturn\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"cost\":0.25}}\n\ndata: [DONE]\n\n";
+    let claude = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10000,\"output_tokens\":1}}}\n\ndata: {\"type\":\"ping\"}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"xorl %eax, %eax\\n jmp .Lreturn\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2000}}\n\n";
+    let overloaded = "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+    let whole = format!("{openrouter}{rest}");
+    for (name, model, answers, want) in [
+        ("whole", "some/model", vec![(whole.as_str(), 0)], "7 tokens in, 3 out"),
+        ("broken", "some/model", vec![(openrouter, 0), (&whole, 0)], "for $0.25"),
+        ("silent", "some/model", vec![(openrouter, 4), (&whole, 0)], "for $0.25"),
+        ("claude", "claude-haiku-5-5", vec![(overloaded, 0), (claude, 0)], "for $0.002"),
+    ] {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("retry").join(format!("stream-{name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        let answers: Vec<(String, u64)> = answers.into_iter().map(|(a, s)| (a.to_string(), s)).collect();
+        std::thread::spawn(move || {
+            for (answer, silence) in answers {
+                let mut c = server.accept().unwrap().0;
+                std::thread::spawn(move || {
+                    let _ = c.read(&mut [0; 100_000]);
+                    write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{answer}").unwrap();
+                    std::thread::sleep(std::time::Duration::from_secs(silence));
+                });
+            }
+        });
+        let o = Command::new(env!("CARGO_BIN_EXE_vcc")).args(["main.c", "-o", "prog", "--yolo", "--model", model]).current_dir(&dir).env("VCC_API", url).env("VCC_PATIENCE", "1").env("VCC_SILENCE", "1").env("OPENROUTER_API_KEY", "fake").env("ANTHROPIC_API_KEY", "fake").output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success() && err.contains(want), "{name}: {err}");
+    }
+}
+
 /// A provider that takes two calls at once, and a program with many functions.
 #[test]
 fn finds_the_providers_limit() {

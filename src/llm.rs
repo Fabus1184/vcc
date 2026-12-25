@@ -1,7 +1,8 @@
 //! The part where a compiler would be.
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::{Condvar, LazyLock, Mutex};
+use std::io::{BufRead, BufReader};
+use std::sync::{mpsc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, String>;
@@ -119,6 +120,109 @@ pub fn api_key(model: &str) -> Res<String> {
     std::env::var(name).ok().filter(|k| !k.is_empty()).ok_or(format!("{name} is not set"))
 }
 
+/// Longest silence in seconds. While a model thinks, its provider sends signs of life.
+const SILENCE: u64 = 120;
+
+/// Ask, and put the answer together from the pieces it arrives in, so that a dead connection
+/// is noticed. Returns the HTTP status and the answer as it would look in one piece.
+fn stream(url: String, headers: Vec<(&'static str, String)>, body: Value) -> Res<(u16, String)> {
+    let silence = Duration::from_secs(std::env::var("VCC_SILENCE").ok().and_then(|s| s.parse().ok()).unwrap_or(SILENCE));
+    let (send, lines) = mpsc::channel::<Res<(u16, String)>>();
+    std::thread::spawn(move || {
+        let sent = headers.iter().fold(AGENT.post(&url), |post, (name, value)| post.header(*name, value)).send_json(&body);
+        let r = match sent {
+            Ok(r) => r,
+            Err(e) => return drop(send.send(Err(format!("could not reach the compiler: {e}")))),
+        };
+        let status = r.status().as_u16();
+        for l in BufReader::new(r.into_body().into_reader()).lines() {
+            // Nobody listens any more after a silence that was too long.
+            if send.send(l.map(|l| (status, l)).map_err(|e| format!("could not read the reply: {e}"))).is_err() {
+                return;
+            }
+        }
+    });
+    let (mut status, mut plain, mut pieces) = (0, String::new(), Pieces::default());
+    loop {
+        match lines.recv_timeout(silence) {
+            Ok(line) => {
+                let (code, l) = line?;
+                status = code;
+                match l.strip_prefix("data:") {
+                    Some(data) => pieces.add(data.trim()),
+                    // Comments and names of events, or an answer in one piece.
+                    None if l.starts_with(':') || l.starts_with("event:") => {}
+                    None => plain += &(l + "\n"),
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => return Err(format!("could not read the reply: nothing for {} seconds", silence.as_secs())),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    match pieces.whole()? {
+        // It had begun to answer before it turned out to be too busy.
+        Some(v) if v["error"]["type"] == "overloaded_error" => Ok((529, v.to_string())),
+        Some(v) => Ok((status, v.to_string())),
+        None => Ok((status, plain)),
+    }
+}
+
+#[derive(Default)]
+struct Pieces {
+    any: bool,
+    text: String,
+    thinking: String,
+    end: Value,
+    usage: serde_json::Map<String, Value>,
+    error: Value,
+    claude: bool,
+}
+
+impl Pieces {
+    fn add(&mut self, data: &str) {
+        let Ok(v) = serde_json::from_str::<Value>(data) else { return };
+        self.any = true;
+        self.claude |= v["type"].is_string();
+        let choice = &v["choices"][0];
+        let text = |a: &Value, b: &Value| a.as_str().or(b.as_str()).unwrap_or("").to_string();
+        self.text += &text(&v["delta"]["text"], &choice["delta"]["content"]);
+        self.thinking += &text(&v["delta"]["thinking"], &choice["delta"]["reasoning"]);
+        for end in [&v["delta"]["stop_reason"], &choice["finish_reason"]] {
+            if !end.is_null() {
+                self.end = end.clone();
+            }
+        }
+        // Claude counts what went in at the start and what came out at the end.
+        for usage in [&v["message"]["usage"], &v["usage"]] {
+            for (name, n) in usage.as_object().into_iter().flatten() {
+                self.usage.insert(name.clone(), n.clone());
+            }
+        }
+        for error in [&v["error"], &choice["error"]] {
+            if !error.is_null() {
+                self.error = error.clone();
+            }
+        }
+    }
+
+    fn whole(self) -> Res<Option<Value>> {
+        if !self.any {
+            return Ok(None);
+        }
+        if self.end.is_null() && self.error.is_null() {
+            return Err("could not read the reply: it stops in the middle".into());
+        }
+        let mut v = if self.claude {
+            json!({"content": [{"thinking": self.thinking}, {"text": self.text}], "stop_reason": self.end})
+        } else {
+            json!({"choices": [{"message": {"content": self.text, "reasoning": self.thinking}, "finish_reason": self.end}]})
+        };
+        v["usage"] = self.usage.into();
+        v["error"] = self.error;
+        Ok(Some(v))
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct Usage {
     pub calls: u64,
@@ -199,6 +303,7 @@ impl Chat {
                 "system": system.iter().filter_map(|m| m["content"].as_str()).collect::<String>(),
                 "messages": messages,
                 "max_tokens": budget,
+                "stream": true,
             });
             if self.effort == "none" {
                 body["thinking"] = json!({"type": "disabled"});
@@ -214,6 +319,7 @@ impl Chat {
                 "max_tokens": budget,
                 "reasoning": {"effort": self.effort},
                 "usage": {"include": true},
+                "stream": true,
             });
             (vec![("Authorization", format!("Bearer {}", self.key))], body)
         };
@@ -221,15 +327,11 @@ impl Chat {
         let (mut wait, mut seen) = (1, 0);
         let (status, reply) = loop {
             Gate::enter();
-            let sent = headers.iter().fold(AGENT.post(&url), |post, (name, value)| post.header(*name, value)).send_json(&body);
-            let answer = sent.map_err(|e| format!("could not reach the compiler: {e}")).and_then(|mut r| {
-                let text = r.body_mut().read_to_string().map_err(|e| format!("could not read the reply: {e}"))?;
-                Ok((r.status(), text))
-            });
+            let answer = stream(url.clone(), headers.clone(), body.clone());
             // Too many requests, too much credit set aside for running ones, an overloaded
             // provider or network: come back later.
             let busy = match &answer {
-                Ok((status, text)) => [429, 502, 503, 529].contains(&status.as_u16()) || status.as_u16() == 402 && text.contains("in-flight"),
+                Ok((status, text)) => [429, 502, 503, 529].contains(status) || *status == 402 && text.contains("in-flight"),
                 Err(_) => true,
             };
             let turned_away = busy && answer.is_ok();
@@ -255,7 +357,7 @@ impl Chat {
             self.usage += Usage { calls: 1, tokens_in, tokens_out, cost, seconds: start.elapsed().as_secs_f64() };
         }
         let error = if reply["error"].is_null() { &reply["choices"][0]["error"] } else { &reply["error"] };
-        if !error.is_null() || !status.is_success() {
+        if !error.is_null() || status != 200 {
             return Err(format!("{provider} (HTTP {status}): {}", error["message"].as_str().unwrap_or("unknown error")));
         }
         let (content, thoughts, end) = if claude {
@@ -264,7 +366,7 @@ impl Chat {
         } else {
             let choice = &reply["choices"][0];
             let text = |name: &str| choice["message"][name].as_str().map(String::from);
-            (text("content").unwrap_or_default(), text("reasoning"), &choice["finish_reason"])
+            (text("content").unwrap_or_default(), text("reasoning").filter(|t| !t.is_empty()), &choice["finish_reason"])
         };
         if end == "refusal" {
             return Err("the model refuses to compile this".into());
