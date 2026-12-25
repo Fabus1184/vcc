@@ -1,0 +1,9 @@
+7 998.50 vécc
+{
+	"name":	"vécc",
+	"tags":	[-2.5, 1000, true, false, null, "a\nb"],
+	"deep":	0.1,
+	"new":	"quote \" and \\ slash"
+}
+{"name":"vécc","tags":[-2.5,1000,true,false,null,"a\nb"],"deep":0.1,"new":"quote \" and \\ slash"}
+1 1

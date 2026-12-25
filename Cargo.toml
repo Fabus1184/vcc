@@ -7,7 +7,6 @@ description = "The vibe C compiler: a real toolchain with an LLM where the code 
 
 [dependencies]
 serde_json = "1"
-toml = "0.9"
 ureq = { version = "3", features = ["json"] }
 
 [profile.dev]

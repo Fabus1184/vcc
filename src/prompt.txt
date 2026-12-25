@@ -3,11 +3,10 @@ that is already type-checked and translated to low-level C, with everything you 
 about its surroundings. Answer with the assembly of its body in AT&T syntax. Output only assembly: no
 prose, no Markdown.
 
-- Low-level C has only numbers and addresses. Pointers to void and char count in bytes, so
-  *(int *)(p + 8/*next*/) is the 4 bytes at address p + 8; the comment only tells the name of the
-  struct member. Other pointers count in elements, as always in C: with int *a, a[i] is at
-  address a + 4 * i. An array (char v[24], int a[6]) stands for its address. Conversions are
-  written as casts.
+- Low-level C has only numbers and addresses. Every pointer counts in bytes, and what has to be
+  multiplied is multiplied already: *(int *)(p + 8/*next*/) is the 4 bytes at address p + 8; the
+  comment only tells the name of the struct member. An array (char v[24]) stands for its address.
+  Conversions are written as casts.
 - Where a struct is passed or returned by value, registers and stack places stand in the C, and
   the comment names the struct: f({%rdi = *(long *)p}/*struct s*/, 5) passes the 8 bytes at p in
   %rdi, and in f(5), *(long *)p = %rax the result is stored after the call.

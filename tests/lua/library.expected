@@ -1,0 +1,18 @@
+{1=1,2=2.5,3="x\
+",4={a=true,b={}},z=-0.0}
+cat:3:a|b|3
+-4	2	3.0	9007199254740992	1e+15	true	15	true
+val=key; v2=k2	4	3
+library.lua:19: attempt to index a nil value (local 'x')
+bad argument #1 to 'string.rep' (string expected, got no value)	[string "x = = 1"]:1: unexpected symbol near '='
+10070401
+nil
+40	6	-6
+300	B	C	D	E	F
+false	42
+100	ä€	2	true
+true	2
+false	library.lua:27: in co 5
+dead
+closed
+3245

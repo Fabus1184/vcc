@@ -23,7 +23,7 @@ fn vcc_on(source: &str, name: &str, args: &[&str], replies: &[&str]) -> Run {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("main.c"), source).unwrap();
-    std::fs::write(dir.join("config.toml"), "openrouter_api_key = \"fake-key\"\n").unwrap();
+    std::fs::write(dir.join(".env"), "# keys\nOPENROUTER_API_KEY=fake-key\nexport ANTHROPIC_API_KEY='fake-key'\n").unwrap();
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", server.local_addr().unwrap());
     let replies: Vec<String> = replies.iter().map(|r| r.to_string()).collect();
@@ -44,10 +44,18 @@ fn vcc_on(source: &str, name: &str, args: &[&str], replies: &[&str]) -> Run {
             }
             let mut body = vec![0; len];
             c.read_exact(&mut body).unwrap();
+            let body_seen = body.clone();
             send.send(String::from_utf8(body).unwrap()).unwrap();
             let text = reply.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
             let reason = if reply == CUT_OFF { "length" } else { "stop" };
             let json = format!("{{\"choices\":[{{\"message\":{{\"content\":\"{text}\"}},\"finish_reason\":\"{reason}\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5,\"cost\":0.25}}}}");
+            let claude = serde_json::from_slice::<serde_json::Value>(&body_seen).unwrap()["model"].as_str().unwrap().starts_with("claude-");
+            let json = if claude {
+                let reason = if reply == CUT_OFF { "max_tokens" } else { "end_turn" };
+                format!("{{\"content\":[{{\"type\":\"thinking\",\"thinking\":\"Hmm.\",\"signature\":\"x\"}},{{\"type\":\"text\",\"text\":\"{text}\"}}],\"stop_reason\":\"{reason}\",\"usage\":{{\"input_tokens\":10000,\"output_tokens\":2000}}}}")
+            } else {
+                json
+            };
             let status = if reply == BUSY { "429 Too Many Requests" } else { "200 OK" };
             write!(c.get_mut(), "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}", json.len()).unwrap();
         }
@@ -62,6 +70,7 @@ fn vcc_on(source: &str, name: &str, args: &[&str], replies: &[&str]) -> Run {
         .env("VCC_PATIENCE", "1")
         .env("SECRET", "hunter2")
         .env_remove("OPENROUTER_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY")
         .output()
         .unwrap();
     Run { stdout: String::from_utf8_lossy(&o.stdout).into_owned(), ok: o.status.success(), stderr: String::from_utf8_lossy(&o.stderr).into_owned(), asked: asked.try_iter().collect(), dir }
@@ -85,6 +94,19 @@ fn assembler_errors_go_back() {
     assert!(r.asked[1].contains("unknown instruction `frob'"));
     assert_eq!(r.asked.len(), 2);
     assert!(r.stderr.contains("for $0.50") && r.stderr.contains("2 model calls") && !r.stderr.contains('\x1b'), "{}", r.stderr);
+}
+
+#[test]
+fn asks_claude() {
+    let r = vcc("claude", &["--model", "claude-haiku-5-5", "--chat"], &["frob", CUT_OFF, &returns(0)]);
+    assert!(r.ok && r.asked.len() == 3, "{}", r.stderr);
+    let q: Vec<serde_json::Value> = r.asked.iter().map(|a| serde_json::from_str(a).unwrap()).collect();
+    assert!(q[0]["system"].as_str().unwrap().len() > 100 && q[0]["messages"].as_array().unwrap().iter().all(|m| m["role"] != "system"));
+    assert!(q[0]["output_config"]["effort"] == "low" && q[2]["max_tokens"].as_u64() > q[1]["max_tokens"].as_u64());
+    // Three calls of 10,000 tokens in and 2,000 out.
+    assert!(r.stderr.contains("for $0.006") && format!("{}{}", r.stdout, r.stderr).contains("Hmm."), "{}{}", r.stdout, r.stderr);
+    let r = vcc("claude-unknown", &["--model", "claude-nope"], &[]);
+    assert!(!r.ok && r.stderr.contains("no price known for claude-nope"), "{}", r.stderr);
 }
 
 #[test]
@@ -171,7 +193,7 @@ fn limits_output() {
 /// The sandbox: no key, no environment, no home, no network, nothing writable but /tmp.
 #[test]
 fn sandboxed() {
-    let probe = "cat config.toml; echo \"env[$SECRET]\"; ls /home /root 2>/dev/null; touch here && echo WRITABLE; echo x > /tmp/f && echo tmp-ok; cat main.c; tail -n +3 /proc/net/dev; false";
+    let probe = "cat .env; echo \"env[$SECRET]\"; ls /home /root 2>/dev/null; touch here && echo WRITABLE; echo x > /tmp/f && echo tmp-ok; cat main.c; tail -n +3 /proc/net/dev; false";
     let r = vcc("sandbox", &["--test", probe], &[&returns(0), "error: done"]);
     // Only what came after the command itself, which is quoted in the report.
     let seen = r.asked[1].rsplit("false\\n").next().unwrap().split("The test exited").next().unwrap();

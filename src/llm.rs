@@ -24,11 +24,27 @@ fn patience() -> u64 {
 /// Errors after which the same question may well be answered.
 pub const OUT_OF_TOKENS: &str = "the model ran out of output tokens";
 pub const NOTHING: &str = "the model returned nothing";
-const API: &str = "https://openrouter.ai/api/v1/chat/completions";
+const OPENROUTER: &str = "https://openrouter.ai/api/v1/chat/completions";
+const ANTHROPIC: &str = "https://api.anthropic.com/v1/messages";
 
-/// $VCC_API points the tests at a fake server.
-fn api() -> String {
-    std::env::var("VCC_API").unwrap_or(API.into())
+/// Dollars per million tokens in and out: Anthropic's answers do not say what they cost.
+const CLAUDE: [(&str, f64, f64); 4] = [
+    ("claude-haiku-5-5", 0.1, 0.5),
+    ("claude-sonnet-5-6", 2.0, 10.0),
+    ("claude-opus-5-6", 4.0, 20.0),
+    ("claude-fable-5-2", 8.0, 40.0),
+];
+/// Haiku costs five times as much for questions with more tokens.
+const HAIKU_LONG: u64 = 100_000;
+
+/// OpenRouter's names have the maker in front, so this one is for Anthropic itself.
+fn is_claude(model: &str) -> bool {
+    model.starts_with("claude-")
+}
+fn claude_cost(model: &str, tokens_in: u64, tokens_out: u64) -> f64 {
+    let Some((name, i, o)) = CLAUDE.into_iter().find(|c| c.0 == model) else { return 0.0 };
+    let long = if name.contains("haiku") && tokens_in > HAIKU_LONG { 5.0 } else { 1.0 };
+    (tokens_in as f64 * i + tokens_out as f64 * o) * long / 1e6
 }
 
 /// Shared, so that connections are reused.
@@ -37,20 +53,33 @@ static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
     config.max_idle_connections(256).max_idle_connections_per_host(256).build().into()
 });
 
-/// config.toml and cache/ live in the project directory.
+/// cache/ lives in the project directory.
 pub fn home() -> PathBuf {
     std::env::var_os("VCC_HOME").unwrap_or(env!("CARGO_MANIFEST_DIR").into()).into()
 }
 
-pub fn api_key() -> Res<String> {
-    if let Ok(k) = std::env::var("OPENROUTER_API_KEY") {
-        return Ok(k);
+/// Fill the environment from .env in the current directory. Only these names, and only what is
+/// not set: the .env of some project must not send the key elsewhere.
+pub fn load_dotenv() {
+    let text = std::fs::read_to_string(".env").unwrap_or_default();
+    for l in text.lines() {
+        let l = l.trim();
+        let Some((name, value)) = l.strip_prefix("export ").unwrap_or(l).split_once('=') else { continue };
+        let (name, value) = (name.trim(), value.trim());
+        let bare = ['"', '\''].iter().find_map(|&q| value.strip_prefix(q)?.strip_suffix(q)).unwrap_or(value);
+        if ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "VCC_MODEL"].contains(&name) && std::env::var_os(name).is_none() {
+            std::env::set_var(name, bare);
+        }
     }
-    let path = home().join("config.toml");
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("no OPENROUTER_API_KEY, and {}: {e}", path.display()))?;
-    // Not showing the parser's message: it could quote the key.
-    let t: toml::Table = text.parse().map_err(|_| format!("{} is not valid TOML", path.display()))?;
-    t.get("openrouter_api_key").and_then(|k| k.as_str()).map(String::from).ok_or(format!("no openrouter_api_key in {}", path.display()))
+}
+
+/// The key for this model.
+pub fn api_key(model: &str) -> Res<String> {
+    if is_claude(model) && !CLAUDE.iter().any(|c| c.0 == model) {
+        return Err(format!("no price known for {model}, only for {}", CLAUDE.map(|c| c.0).join(", ")));
+    }
+    let name = if is_claude(model) { "ANTHROPIC_API_KEY" } else { "OPENROUTER_API_KEY" };
+    std::env::var(name).ok().filter(|k| !k.is_empty()).ok_or(format!("{name} is not set"))
 }
 
 #[derive(Default, Clone, Copy)]
@@ -121,17 +150,40 @@ impl Chat {
 
     /// One model call. Its cost counts even if the answer is useless.
     pub fn ask(&mut self) -> Res<String> {
-        let body = json!({
-            "model": self.model,
-            "messages": self.messages,
-            "max_tokens": if self.cut_off || self.is_long() { LARGE_BUDGET } else { BUDGET },
-            "reasoning": {"effort": self.effort},
-            "usage": {"include": true},
-        });
+        let claude = is_claude(&self.model);
+        let provider = if claude { "Anthropic" } else { "OpenRouter" };
+        let budget = if self.cut_off || self.is_long() { LARGE_BUDGET } else { BUDGET };
+        // $VCC_API points the tests at a fake server.
+        let url = std::env::var("VCC_API").unwrap_or(if claude { ANTHROPIC } else { OPENROUTER }.into());
+        let (headers, body) = if claude {
+            let (system, messages): (Vec<&Value>, Vec<&Value>) = self.messages.iter().partition(|m| m["role"] == "system");
+            let mut body = json!({
+                "model": self.model,
+                "system": system.iter().filter_map(|m| m["content"].as_str()).collect::<String>(),
+                "messages": messages,
+                "max_tokens": budget,
+            });
+            if self.effort == "none" {
+                body["thinking"] = json!({"type": "disabled"});
+            } else {
+                body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+                body["output_config"] = json!({"effort": self.effort});
+            }
+            (vec![("x-api-key", self.key.clone()), ("anthropic-version", "2023-06-01".into())], body)
+        } else {
+            let body = json!({
+                "model": self.model,
+                "messages": self.messages,
+                "max_tokens": budget,
+                "reasoning": {"effort": self.effort},
+                "usage": {"include": true},
+            });
+            (vec![("Authorization", format!("Bearer {}", self.key))], body)
+        };
         let start = Instant::now();
         let mut wait = 1;
         let (status, reply) = loop {
-            let sent = AGENT.post(api()).header("Authorization", &format!("Bearer {}", self.key)).send_json(&body);
+            let sent = headers.iter().fold(AGENT.post(&url), |post, (name, value)| post.header(*name, value)).send_json(&body);
             let answer = sent.map_err(|e| format!("could not reach the compiler: {e}")).and_then(|mut r| {
                 let text = r.body_mut().read_to_string().map_err(|e| format!("could not read the reply: {e}"))?;
                 Ok((r.status(), text))
@@ -139,7 +191,7 @@ impl Chat {
             // Too many requests, too much credit set aside for running ones, an overloaded
             // provider or network: come back later.
             let busy = match &answer {
-                Ok((status, text)) => [429, 502, 503].contains(&status.as_u16()) || status.as_u16() == 402 && text.contains("in-flight"),
+                Ok((status, text)) => [429, 502, 503, 529].contains(&status.as_u16()) || status.as_u16() == 402 && text.contains("in-flight"),
                 Err(_) => true,
             };
             if busy && wait <= patience() {
@@ -148,28 +200,33 @@ impl Chat {
                 continue;
             }
             let (status, text) = answer?;
-            let reply: Value = serde_json::from_str(&text).map_err(|_| format!("OpenRouter sent something that is not JSON (HTTP {status})"))?;
+            let reply: Value = serde_json::from_str(&text).map_err(|_| format!("{provider} sent something that is not JSON (HTTP {status})"))?;
             break (status, reply);
         };
         let u = &reply["usage"];
-        let usage = Usage {
-            calls: 1,
-            tokens_in: u["prompt_tokens"].as_u64().unwrap_or(0),
-            tokens_out: u["completion_tokens"].as_u64().unwrap_or(0),
-            cost: u["cost"].as_f64().unwrap_or(0.0),
-            seconds: start.elapsed().as_secs_f64(),
-        };
+        let count = |names: &[&str]| names.iter().filter_map(|n| u[*n].as_u64()).sum();
+        let (tokens_in, tokens_out) = (count(&["prompt_tokens", "input_tokens"]), count(&["completion_tokens", "output_tokens"]));
+        let cost = if claude { claude_cost(&self.model, tokens_in, tokens_out) } else { u["cost"].as_f64().unwrap_or(0.0) };
         if u.is_object() {
-            self.usage += usage;
+            self.usage += Usage { calls: 1, tokens_in, tokens_out, cost, seconds: start.elapsed().as_secs_f64() };
         }
         let error = if reply["error"].is_null() { &reply["choices"][0]["error"] } else { &reply["error"] };
         if !error.is_null() || !status.is_success() {
-            return Err(format!("OpenRouter (HTTP {status}): {}", error["message"].as_str().unwrap_or("unknown error")));
+            return Err(format!("{provider} (HTTP {status}): {}", error["message"].as_str().unwrap_or("unknown error")));
         }
-        let choice = &reply["choices"][0];
-        let content = choice["message"]["content"].as_str().unwrap_or("").to_string();
+        let (content, thoughts, end) = if claude {
+            let all = |kind: &str| reply["content"].as_array().into_iter().flatten().filter_map(|b| b[kind].as_str()).collect::<String>();
+            (all("text"), Some(all("thinking")).filter(|t| !t.is_empty()), &reply["stop_reason"])
+        } else {
+            let choice = &reply["choices"][0];
+            let text = |name: &str| choice["message"][name].as_str().map(String::from);
+            (text("content").unwrap_or_default(), text("reasoning"), &choice["finish_reason"])
+        };
+        if end == "refusal" {
+            return Err("the model refuses to compile this".into());
+        }
         // Half an answer is no use, also not as part of the conversation.
-        if choice["finish_reason"] == "length" {
+        if end == "length" || end == "max_tokens" {
             self.cut_off = true;
             return Err(OUT_OF_TOKENS.into());
         }
@@ -177,8 +234,8 @@ impl Chat {
             return Err(NOTHING.into());
         }
         self.say("assistant", &content);
-        if let Some(r) = choice["message"]["reasoning"].as_str() {
-            self.thoughts.push((self.messages.len() - 1, r.into()));
+        if let Some(t) = thoughts {
+            self.thoughts.push((self.messages.len() - 1, t));
         }
         Ok(content)
     }

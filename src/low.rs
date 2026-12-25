@@ -277,7 +277,11 @@ pub fn chains(s: &str) -> (String, Vec<String>) {
             let last = steps.last().unwrap();
             let (operand, register) = last[last.find(' ').unwrap() + 1..].rsplit_once(", ").unwrap();
             let (operand, register) = (operand.to_string(), register.to_string());
-            let end = if place { format!("place{} is {operand}, {}", known.len(), &last[..last.find(' ').unwrap()]) } else { format!("load{} is {register}", known.len()) };
+            let end = if place { format!("place{} is {operand}, written with {}", known.len(), match last.split(' ').next().unwrap() {
+                "movsbl" | "movzbl" => "movb",
+                "movswl" | "movzwl" => "movw",
+                same => same,
+            }) } else { format!("load{} is {register}", known.len()) };
             if place {
                 steps.pop();
             }
@@ -428,7 +432,8 @@ mod tests {
     fn names_the_chains() {
         for (c, text, steps) in [
             ("up = *(void **)(*(void **)fs + 80/*x*/);", "up = load1;", "load1: fs in %rax; movq (%rax), %rax; movq 80(%rax), %rax; load1 is %rax"),
-            ("*(int *)(*(void **)p + 4) = 1", "place1 = 1", "place1: p in %rax; movq (%rax), %rax; place1 is 4(%rax), movl"),
+            ("*(int *)(*(void **)p + 4) = 1", "place1 = 1", "place1: p in %rax; movq (%rax), %rax; place1 is 4(%rax), written with movl"),
+            ("*(unsigned char *)(*(void **)p + 4) = 1", "place1 = 1", "place1: p in %rax; movq (%rax), %rax; place1 is 4(%rax), written with movb"),
             ("*(int *)(*(void **)(p - 8) + (long)i * 16 + 4) == 1", "load1 == 1", "load1: p in %rax; movq -8(%rax), %rax; add (long)i * 16 + 4; movl (%rax), %eax; load1 is %eax"),
             ("load1 = *(int *)*(void **)p", "load1 = *(int *)*(void **)p", ""),
             ("*(int *)(p + 4) + a * (*(int *)b)", "*(int *)(p + 4) + a * (*(int *)b)", ""),

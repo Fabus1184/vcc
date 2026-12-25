@@ -35,7 +35,7 @@ const HELP: &str = "usage: vcc [options] file...
   --yolo        no proofreading: cheaper, faster, wronger
   --cache       reuse functions accepted in earlier --cache builds, and keep new ones
   --chat        show the exact conversation with the model
-  --model ID    OpenRouter model (or $VCC_MODEL)
+  --model ID    OpenRouter model, or claude-... from Anthropic (or $VCC_MODEL)
   --effort E    how hard the model thinks: none, low (default), medium, high
   --json        report on stdout as JSON, for other tools
   -O LEVEL      passed on to the model: -O0 (default), -O1, -O2, -O3, -Os, ...
@@ -192,7 +192,7 @@ fn build(o: &Opts, units: &mut Vec<Unit>, jobs: &mut Vec<Job>) -> Res<()> {
             let chat = llm::Chat {
                 model: o.model.clone(),
                 effort: o.effort.clone(),
-                key: llm::api_key()?,
+                key: llm::api_key(&o.model)?,
                 messages: vec![],
                 thoughts: vec![],
                 usage: Default::default(),
@@ -268,6 +268,7 @@ fn link_and_test(o: &Opts, units: &[Unit], jobs: &mut [Job]) -> Res<Vec<u8>> {
 }
 
 fn main() -> ExitCode {
+    llm::load_dotenv();
     // Known early, so that wrong options are reported as JSON as well.
     let json = std::env::args().any(|a| a == "--json");
     if json {

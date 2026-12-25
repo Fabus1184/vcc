@@ -1,0 +1,12 @@
+false	errors.lua:1: deep
+false	H:errors.lua:1: deep
+false	errors.lua:2: attempt to compare two table values
+false	errors.lua:2: attempt to get length of a number value
+false	errors.lua:2: attempt to add a 'string' with a 'number'
+false	errors.lua:2: number has no integer representation
+errors.lua:2: stack overflow
+nil	[string "for"]:1: <name> expected near <eof>
+nil	[string "x = 'abc"]:1: unfinished string near <eof>
+nil	[string "goto nope"]:1: no visible label 'nope' for <goto> at line 1
+nil	[string "local x <const> = 1; x = 2"]:1: attempt to assign to const variable 'x'
+stack traceback

@@ -52,10 +52,10 @@ pub fn test(command: &str, exe: &[u8]) -> Res<Option<String>> {
     c.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
     c.arg("--ro-bind").arg(&cwd).arg(&cwd);
     // The program's output goes to the model, so keep the API key out of its reach.
-    if let Ok(key) = crate::llm::home().join("config.toml").canonicalize() {
-        if key.starts_with(&cwd) {
-            c.arg("--ro-bind").arg("/dev/null").arg(key);
-        }
+    let mut keys: Vec<_> = [&cwd, &crate::llm::home()].iter().filter_map(|d| d.join(".env").canonicalize().ok()).filter(|k| k.starts_with(&cwd)).collect();
+    keys.dedup();
+    for key in keys {
+        c.arg("--ro-bind").arg("/dev/null").arg(key);
     }
     c.arg("--ro-bind").arg(&prog).arg("/prog").arg("--chdir").arg(&cwd);
     c.args(["--setenv", "PROG", "/prog", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/tmp", "--setenv", "LC_ALL", "C.UTF-8"]);

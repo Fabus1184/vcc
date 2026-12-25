@@ -33,11 +33,11 @@
 ## Try it
 
 ```sh
-echo 'openrouter_api_key = "sk-or-..."' > config.toml
+export OPENROUTER_API_KEY=sk-or-...     # or in .env
 vcc tests/hello.c -o hello && ./hello
 ```
 
-Needs x86-64 Linux and an [OpenRouter](https://openrouter.ai) key. [Build it](CONTRIBUTING.md) first. Your code goes to OpenRouter and the model's provider.
+Needs x86-64 Linux and an [OpenRouter](https://openrouter.ai) key, or `ANTHROPIC_API_KEY` for `--model claude-haiku-5-5`. [Build it](CONTRIBUTING.md) first. Your code goes to whoever runs the model.
 
 ## How it works
 
@@ -88,7 +88,7 @@ usage: vcc [options] file...
   --yolo        no proofreading: cheaper, faster, wronger
   --cache       reuse functions accepted in earlier --cache builds, and keep new ones
   --chat        show the exact conversation with the model
-  --model ID    OpenRouter model (or $VCC_MODEL)
+  --model ID    OpenRouter model, or claude-... from Anthropic (or $VCC_MODEL)
   --effort E    how hard the model thinks: none, low (default), medium, high
   --json        report on stdout as JSON, for other tools
   -O LEVEL      passed on to the model: -O0 (default), -O1, -O2, -O3, -Os, ...
