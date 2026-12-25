@@ -251,7 +251,7 @@ fn frames_fit_the_abi() {
                     ("int" | "float", _) => 4,
                     _ => 8,
                 };
-                Some((n.split('[').next().unwrap().to_string(), at.to_string(), size))
+                Some((n.split('[').next().unwrap().trim_start_matches('*').to_string(), at.to_string(), size))
             })
             .collect();
         let slot = |n: &str| slots.iter().find(|s| s.0 == n).unwrap_or_else(|| panic!("no {n} in\n{prompt}")).1.clone();
@@ -261,7 +261,7 @@ fn frames_fit_the_abi() {
                 let (_, at, size) = slots.iter().find(|s| s.0 == format!("p{i}")).unwrap();
                 body += &format!(" leaq {at}, %rsi\n leaq out+{}(%rip), %rdi\n movl ${size}, %edx\n call memcpy\n", i * 24);
             }
-            body += &format!(" movq {}, %rdi\n leaq {}, %rsi\n movl $24, %edx\n call memcpy\n xorl %eax, %eax\n jmp .Lreturn\n", slot("address of the space for the result"), slot("p7"));
+            body += &format!(" movq {}, %rdi\n leaq {}, %rsi\n movl $24, %edx\n call memcpy\n xorl %eax, %eax\n jmp .Lreturn\n", slot("__result"), slot("p7"));
         } else {
             let value = |key: &str| prompt.split(&format!("{key} = ")).nth(1).unwrap().split([',', '\n']).next().unwrap().replace("the address ", "");
             let ap = |off: i64| format!("{}(%rbp)", slot("ap").split('(').next().unwrap().parse::<i64>().unwrap() + off);

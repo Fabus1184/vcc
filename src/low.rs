@@ -226,3 +226,54 @@ pub fn mentions(s: &str, word: &str) -> bool {
         !part(before) && !(before == Some('-') && !word.starts_with('-') && word.starts_with(|c: char| c.is_ascii_digit())) && !part(s[i + word.len()..].chars().next())
     })
 }
+
+// Where the text for a C compiler and that for the model differ, both are in it.
+const C: char = '\u{1}';
+const MODEL: char = '\u{2}';
+const END: char = '\u{3}';
+
+pub fn both(c: &str, model: &str) -> String {
+    format!("{C}{c}{MODEL}{model}{END}")
+}
+
+pub fn pick(s: &str, model: bool) -> String {
+    let (mut out, mut open) = (String::new(), vec![]);
+    for c in s.chars() {
+        match c {
+            C => open.push(false),
+            MODEL => *open.last_mut().unwrap() = true,
+            END => drop(open.pop()),
+            _ if open.iter().all(|&m| m == model) => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Where the arguments of a call begin: after the parenthesis that its last one closes.
+pub fn arguments(call: &str) -> usize {
+    let (mut depth, mut quote, mut start, mut skip) = (0, None, 0, false);
+    for (i, c) in call.char_indices() {
+        match (c, quote) {
+            _ if skip => skip = false,
+            ('\\', Some(_)) => skip = true,
+            (_, Some(q)) => quote = if c == q { None } else { quote },
+            ('"' | '\'', _) => quote = Some(c),
+            ('(', _) => {
+                if depth == 0 {
+                    start = i + 1;
+                }
+                depth += 1;
+            }
+            (')', _) => depth -= 1,
+            _ => {}
+        }
+    }
+    start
+}
+
+pub fn uncommented(s: &str) -> String {
+    let mut parts = s.split("/*");
+    let first = parts.next().unwrap_or("").to_string();
+    first + &parts.map(|p| p.split_once("*/").map_or(p, |p| p.1)).collect::<String>()
+}

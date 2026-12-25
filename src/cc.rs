@@ -116,6 +116,8 @@ struct Body {
     taken: HashSet<String>,
     /// The low-level C so far.
     text: String,
+    /// The same for a C compiler, which has other ways to pass structs.
+    c_text: String,
     depth: usize,
     /// Goes in front of the next line.
     prefix: String,
@@ -254,6 +256,51 @@ impl Ex {
     }
     fn is_literal(&self) -> bool {
         matches!(&self.low, Low::Text(s, _) if low::is_literal(s))
+    }
+}
+
+/// The parts of a struct that travel in registers: where in memory, and the register.
+fn parts(t: &Ty, at: &Addr, regs: &[String]) -> Vec<(String, String)> {
+    let size = t.size().unwrap_or(0);
+    let part = |(i, r): (usize, &String)| {
+        let (off, sse) = (i as u64 * 8, r.starts_with('x'));
+        let n = (size - off).min(8);
+        let name = match (n, sse) {
+            (8, true) => "double",
+            (4, true) => "float",
+            (8, _) => "long",
+            (4, _) => "int",
+            (2, _) => "short",
+            (1, _) => "char",
+            _ => return (format!("{n} bytes at {}", at.plus(off).pointer().0), format!("%{r}")),
+        };
+        (at.plus(off).object(name).0, if sse { format!("%{r}") } else { sub_reg(r, n) })
+    };
+    regs.iter().enumerate().map(part).collect()
+}
+
+/// The registers a struct is returned in.
+fn result_regs(t: &Ty) -> Option<Vec<String>> {
+    let (mut i, mut x) = (["rax", "rdx"].iter(), ["xmm0", "xmm1"].iter());
+    Some(classes(t)?.iter().map(|&sse| if sse { x.next() } else { i.next() }.unwrap().to_string()).collect())
+}
+
+/// `address = call` for a struct, for C and in single steps for the model.
+fn store_result(t: &Ty, to: &Addr, call: &str) -> String {
+    let (a, name) = (to.pointer(), low::passed(t));
+    let c = format!("{} = {call}", whole(t, &a));
+    match result_regs(t) {
+        _ if !low::pure(&a.0) => c,
+        Some(regs) => {
+            let stores: Vec<String> = parts(t, to, &regs).into_iter().map(|(m, r)| format!("{m} = {r}")).collect();
+            low::both(&c, &format!("{call}, {}/*{name}*/", stores.join(", ")))
+        }
+        None => {
+            // The first argument is the address for the result.
+            let args = low::arguments(call);
+            let (f, rest) = (&call[..args], &call[args..]);
+            low::both(&c, &format!("{f}{}/*for the {name}*/{}{rest}", low::paren(&a, low::ASSIGN), if rest == ")" { "" } else { ", " }))
+        }
     }
 }
 
@@ -693,7 +740,7 @@ impl Parser {
     /// Copy a struct, or let a call store its result directly.
     fn copy(&mut self, to: &Addr, e: &Ex) -> String {
         match &e.call {
-            Some(c) => format!("{} = {c}", whole(&e.ty, &to.pointer())),
+            Some(c) => store_result(&e.ty, to, c),
             None => format!("__copy({}, {}, {})", low::paren(&to.pointer(), low::ASSIGN), low::paren(&e.text(), low::ASSIGN), e.ty.size().unwrap_or(0)),
         }
     }
@@ -705,9 +752,10 @@ impl Parser {
         }
         self.by_value(t);
         let tmp = self.temporary(at, "tmp", t)?;
-        let e = e.low((format!("({} = {call}, {tmp})", whole(t, &(tmp.to_string(), low::POST))), low::POST));
-        let code = format!("{} = {call}", whole(t, &(tmp.to_string(), low::POST)));
-        Ok(Ex { effect: Some(code.clone()), call: Some(call), first: Some((code, Addr::variable(&tmp, t))), ..e })
+        let place = Addr::variable(&tmp, t);
+        let code = store_result(t, &place, &call);
+        let e = e.low((format!("({code}, {tmp})"), low::POST));
+        Ok(Ex { effect: Some(code.clone()), call: Some(call), first: Some((code, place)), ..e })
     }
 
     fn is_type(&self, n: usize) -> bool {
@@ -1201,7 +1249,9 @@ impl Parser {
             Ok(())
         })?;
         self.scopes.pop();
-        let body = self.body.take().unwrap();
+        let mut body = self.body.take().unwrap();
+        body.c_text = low::pick(&body.text, false);
+        body.text = low::pick(&body.text, true);
         if let Some((l, at)) = body.gotos.iter().find(|(l, _)| !body.labels.contains(l)) {
             return self.err_at(*at, format!("no label `{l}' in this function"));
         }
@@ -1465,11 +1515,27 @@ impl Parser {
                     self.emit("return;");
                 } else {
                     self.assignable(&ret, &e, at, "return value")?;
-                    let v = match ret.record() {
-                        Some(_) => e.call.clone().unwrap_or_else(|| whole(&ret, &e.text())),
-                        None => self.to(&e, &ret).0,
+                    if ret.record().is_none() {
+                        let v = self.to(&e, &ret).0;
+                        self.emit(&format!("return {v};"));
+                        return self.want(";");
+                    }
+                    let mut e = self.settle(e);
+                    if e.text().1 < low::ADD {
+                        let t = self.temporary(at, "tmp", &ptr(void()))?;
+                        self.emit(&format!("{t} = {};", low::paren(&e.text(), low::ASSIGN)));
+                        e = e.low((t.to_string(), low::POST));
+                    }
+                    let (c, name) = (format!("return {};", whole(&ret, &e.text())), low::passed(&ret));
+                    let model = match result_regs(&ret) {
+                        _ if !low::pure(&e.text().0) => c.clone(),
+                        Some(regs) => {
+                            let loads: Vec<String> = parts(&ret, &e.place(), &regs).into_iter().map(|(m, r)| format!("{r} = {m}")).collect();
+                            format!("{}; return;/*{name}*/", loads.join(", "))
+                        }
+                        None => format!("__copy(__result, {}, {})/*{name}*/; return;", low::paren(&e.text(), low::ASSIGN), ret.size().unwrap_or(0)),
                     };
-                    self.emit(&format!("return {v};"));
+                    self.emit(&low::both(&c, &model));
                 }
                 self.want(";")
             }
@@ -2149,15 +2215,13 @@ impl Parser {
         let sig = t.func().unwrap();
         let direct = matches!(&f.v, Some(Val::A(s, 0)) if f.text().0 == *s);
         let callee = if direct { f.text().0 } else { format!("(({}){})", low::signature(sig, "(*)", false), low::paren(&f.text(), low::UNARY)) };
-        let mut args: Vec<String> = vec![];
+        let (mut args, mut types, mut structs): (Vec<String>, Vec<_>, Vec<(usize, Ex)>) = (vec![], vec![], vec![]);
         let (mut n, mut outgoing) = (0, 0);
         while !self.is(")") {
             let here = self.i;
             let a = self.assign()?;
             let mut a = self.value(a);
-            if classes(&a.ty).is_none() {
-                a = self.settle(a);
-            }
+            a = self.settle(a);
             self.usable(&a.ty, here)?;
             match sig.params.get(n) {
                 Some((_, p)) => {
@@ -2171,13 +2235,20 @@ impl Parser {
             let text = match sig.params.get(n) {
                 _ if a.ty.record().is_some() => {
                     self.by_value(&a.ty);
-                    a.call.clone().unwrap_or_else(|| whole(&a.ty, &a.text()))
+                    structs.push((args.len(), a.clone()));
+                    whole(&a.ty, &a.text())
                 }
                 Some((_, p)) => low::paren(&self.to(&a, p), low::ASSIGN),
                 None if a.ty.is_float() => low::paren(&self.to(&a, &float(8)), low::ASSIGN),
                 None if a.ty.pointee().is_some() && matches!(a.v, Some(Val::I(_))) => format!("(void *){}", low::paren(&a.text(), low::UNARY)),
                 None => low::paren(&a.text(), low::ASSIGN),
             };
+            let passed = match sig.params.get(n) {
+                Some((_, p)) => p.clone(),
+                None if a.ty.is_float() => float(8),
+                None => a.ty.clone(),
+            };
+            types.push((None, passed));
             args.push(text);
             n += 1;
             // An upper bound: small structs may fit into registers.
@@ -2193,6 +2264,15 @@ impl Parser {
         self.usable(&sig.ret, at)?;
         if let Some(b) = self.recording() {
             b.outgoing = b.outgoing.max(outgoing);
+        }
+        // Where the parts of structs go.
+        let arrivals = convention(&Func { ret: sig.ret.clone(), params: types, variadic: false, proto: true }, true).1;
+        for (i, e) in structs.iter().filter(|s| low::pure(&s.1.text().0)) {
+            let moves = match &arrivals[*i] {
+                Arrival::Regs(regs) => parts(&e.ty, &e.place(), regs).into_iter().map(|(m, r)| format!("{r} = {m}")).collect::<Vec<_>>().join(", "),
+                Arrival::Stack(at) => format!("{at}(%rsp) = {} bytes at {}", e.ty.size().unwrap_or(0), e.text().0),
+            };
+            args[*i] = low::both(&args[*i], &format!("{{{moves}}}/*{}*/", low::passed(&e.ty)));
         }
         self.result(&sig.ret, format!("{callee}({})", args.join(", ")), at)
     }
@@ -2792,7 +2872,7 @@ impl Parser {
             -(base as i64)
         };
         if classes(&f.ret).is_none() && f.ret.record().is_some() {
-            let at = slot("address of the space for the result, 8 bytes".into(), None, 8, 8);
+            let at = slot("void *__result".into(), None, 8, 8);
             stores += &format!("    movq %rdi, {at}(%rbp)\n");
             leave = format!("    movq {at}(%rbp), %rax\n");
         }
@@ -2890,10 +2970,10 @@ impl Parser {
                 first += &format!("    char *{name} = (char *)&{name}__value;\n");
                 let _ = t;
             }
-            for (_, name, t, align) in f.body.locals.iter().filter(|l| low::mentions(&f.body.text, &l.1)) {
+            for (_, name, t, align) in f.body.locals.iter().filter(|l| low::mentions(&f.body.c_text, &l.1)) {
                 first += &format!("    _Alignas({align}) {};\n", low::variable(name, t));
             }
-            let mut text = f.body.text.clone();
+            let mut text = f.body.c_text.clone();
             for g in f.body.globals.values().map(|&i| &self.globals[i].sym).filter(|s| s.contains('.')) {
                 text = text.replace(g.as_str(), &c_name(g));
             }
@@ -2951,7 +3031,10 @@ impl Parser {
             constants += &format!("    .align {}\n.Lflt{i}:\n{}", bytes.len(), emit_bytes(bytes));
         }
         section("Floating-point constants, already in memory at these labels:", lines);
-        section("Structs passed by value:", b.records.iter().map(|t| format!("  {}: {} bytes\n", low::passed(t), t.size().unwrap_or(0))).collect());
+        section("Structs passed by value:", b.records.iter().filter(|t| low::mentions(&low::uncommented(&b.text), &low::passed(t))).map(|t| format!("  {}: {} bytes\n", low::passed(t), t.size().unwrap_or(0))).collect());
+        if b.text.contains(" % ") || b.text.contains(" %= ") {
+            section("Mind the remainder:", vec!["  a % b is in %edx (%rdx) after the division; %eax (%rax) holds a / b\n".into()]);
+        }
         if b.varargs {
             section("A va_list is 24 bytes:", vec!["  offset 0: unsigned int gp_offset\n  offset 4: unsigned int fp_offset\n  offset 8: void *overflow_arg_area\n  offset 16: void *reg_save_area\n".into()]);
         }

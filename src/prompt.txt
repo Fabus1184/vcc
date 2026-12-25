@@ -7,7 +7,10 @@ prose, no Markdown.
   *(int *)(p + 8/*next*/) is the 4 bytes at address p + 8; the comment only tells the name of the
   struct member. Other pointers count in elements, as always in C: with int *a, a[i] is at
   address a + 4 * i. An array (char v[24], int a[6]) stands for its address. Conversions are
-  written as casts. Structs only appear as *(struct s *)address, where one is passed by value.
+  written as casts.
+- Where a struct is passed or returned by value, registers and stack places stand in the C, and
+  the comment names the struct: f({%rdi = *(long *)p}/*struct s*/, 5) passes the 8 bytes at p in
+  %rdi, and in f(5), *(long *)p = %rax the result is stored after the call.
 - __copy(to, from, n) and __zero(to, n) are not functions: write the moves for these n bytes
   yourself, as a loop if there are many. The value of __copy is the address to.
 - The label, the stack frame, storing the parameters and the exit are already written. Your

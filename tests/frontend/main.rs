@@ -128,7 +128,7 @@ fn hands_out_facts() {
         ("case 7:", 1),
         ("case 9:", 1),
         ("return -2;", 1),
-        ("    *(struct v *)tmp = made(3);\n    return *(int *)tmp;\n", 1),
+        ("    made(tmp/*for the struct v*/, 3);\n    return *(int *)tmp;\n", 1),
         ("return (int)((unsigned long)(x - -2 + 32) + 24ul);", 1),
         ("return (int)((*(unsigned int *)v & 0x7u) >> 1", 0),
     ] {
@@ -178,7 +178,7 @@ fn prompts_hold_the_facts() {
         ".Lstr1: \"%ld\\n\"  (5 bytes)",
         ".Lflt0: 2.5  (double)",
         "(int)((double)count.",
-        "struct two: 16 bytes",
+        "%xmm0 = *(double *)t, %rax = *(long *)(t + 8); return;/*struct two*/",
         "f: in %xmm0",
         "t: in %xmm0 and %rdi",
         "movsd %xmm0, -16(%rbp)\n    movq %rdi, -8(%rbp)\n    movsd %xmm1, -24(%rbp)\n    movq %rsi, -32(%rbp)",
