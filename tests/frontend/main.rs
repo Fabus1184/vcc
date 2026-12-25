@@ -120,15 +120,15 @@ fn hands_out_facts() {
     let (ok, out, err) = run(&d, VCC, &["--prompts", "t.c"]);
     assert!(ok, "{err}");
     for (want, times) in [
-        ("*(void **)(v + 16/*b*/) ? -2.5 : 2.5 + -2.5;", 0),
-        ("*(char **)(v + 16/*b*/) ? -2.5 : 2.5 + -2.5;", 1),
+        ("*(char **)(v + 16/*b*/) ? -2.5 : 2.5 + -2.5;", 0),
+        ("*(void **)(v + 16/*b*/) ? -2.5 : 2.5 + -2.5;", 1),
         (": -2.5  (double)", 1),
         (": 2.5  (double)", 1),
         ("return v + 24;", 1),
         ("case 7:", 1),
         ("case 9:", 1),
         ("return -2;", 1),
-        ("    made(tmp/*for the struct v*/, 3);\n    return *(int *)tmp;\n", 1),
+        ("    made(tmp/*for the struct v*/, 3);\n    return *(int *)(tmp + 0/*type*/);\n", 1),
         ("return (int)((unsigned long)(x - -2 + 32) + 24ul);", 1),
         ("return (int)((*(unsigned int *)v & 0x7u) >> 1", 0),
     ] {
@@ -185,7 +185,7 @@ fn prompts_hold_the_facts() {
         "x: in %xmm1",
         "y: in %rsi",
         "returns bytes 0 to 7 in %xmm0, bytes 8 to 15 in %rax",
-        "int printf(char *, ...);",
+        "int printf(void *, ...);",
         "-16(%rbp): char t[16]\n",
         "-24(%rbp): double x\n",
         "-144(%rbp): char st[144]\n",

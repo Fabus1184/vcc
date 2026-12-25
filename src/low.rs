@@ -1,5 +1,6 @@
 //! Low-level C, the text the model reads: numbers and addresses only. Struct members, elements
-//! of arrays of structs and bit-fields are loads and stores at byte offsets. It is still real C.
+//! of arrays and bit-fields are loads and stores at byte offsets, and every pointer is a `void *`
+//! that counts in bytes. It is still real C.
 use crate::types::*;
 
 // How tightly an expression holds together. Binary operators are BINARY + their level.
@@ -24,12 +25,9 @@ pub enum Low {
 #[derive(Clone)]
 pub struct Addr {
     pub base: Text,
-    /// What `base` points to, if that is a number or a pointer; else it counts in bytes.
-    pub elem: Option<String>,
-    pub size: i64,
-    /// `base` is a variable and this is its address.
-    pub var: bool,
-    /// `base` is an array.
+    /// `base` is a variable of this type, and this is its address.
+    pub var: Option<String>,
+    /// `base` is an array of char.
     pub array: bool,
     /// Index, whether it has 64 bits, bytes per step.
     pub terms: Vec<(Text, bool, i64)>,
@@ -46,7 +44,7 @@ fn star(t: &str) -> String {
     if t.ends_with('*') { format!("{t}*") } else { format!("{t} *") }
 }
 
-/// The type of a number or pointer; structs behind pointers are just bytes.
+/// The type of a number or pointer; what is behind a pointer shows only where it is used.
 pub fn scalar(t: &Ty) -> Option<String> {
     let v = if t.vol { "volatile " } else { "" };
     Some(match &*t.k {
@@ -55,20 +53,9 @@ pub fn scalar(t: &Ty) -> Option<String> {
         K::Float(4) => format!("{v}float"),
         K::Float(8) => format!("{v}double"),
         K::Float(_) => format!("{v}long double"),
-        K::Ptr(p) => star(&scalar(p).unwrap_or("void".into())),
+        K::Ptr(_) => "void *".into(),
         _ => return None,
     })
-}
-
-/// Innermost element and their number.
-fn flat(t: &Ty) -> (&Ty, Option<u64>) {
-    match &*t.k {
-        K::Array(e, n) => {
-            let (e, m) = flat(e);
-            (e, n.and_then(|n| Some(n * m?)))
-        }
-        _ => (t, Some(1)),
-    }
 }
 
 /// The declaration of a variable.
@@ -77,12 +64,7 @@ pub fn variable(name: &str, t: &Ty) -> String {
     if let Some(s) = scalar(t) {
         return join(s);
     }
-    let (e, n) = flat(t);
-    let (e, n) = match scalar(e) {
-        Some(s) => (s, n),
-        None => ("char".into(), t.size()),
-    };
-    format!("{}[{}]", join(e), n.map_or(String::new(), |n| n.to_string()))
+    format!("char {name}[{}]", t.size().map_or(String::new(), |n| n.to_string()))
 }
 
 /// A type as it is passed and returned.
@@ -105,53 +87,48 @@ pub fn signature(f: &Func, name: &str, named: bool) -> String {
 }
 
 impl Addr {
-    /// Something that holds an address of a `t`.
-    pub fn new(base: Text, t: &Ty) -> Addr {
-        let elem = scalar(t);
-        let size = if elem.is_some() { t.size().unwrap_or(1) as i64 } else { 1 };
-        Addr { base, elem, size, var: false, array: false, terms: vec![], off: 0, note: String::new() }
+    /// Something that holds an address.
+    pub fn new(base: Text) -> Addr {
+        Addr { base, var: None, array: false, terms: vec![], off: 0, note: String::new() }
     }
     /// The place of a variable.
     pub fn variable(name: &str, t: &Ty) -> Addr {
-        Addr { var: scalar(t).is_some(), array: matches!(*t.k, K::Array(..)), ..Addr::new((name.into(), POST), flat(t).0) }
+        Addr { var: scalar(t), array: scalar(t).is_none(), ..Addr::new((name.into(), POST)) }
     }
     pub fn plus(&self, off: u64) -> Addr {
         Addr { off: self.off + off as i64, ..self.clone() }
     }
     fn start(&self) -> Text {
-        if self.var { (format!("&{}", self.base.0), UNARY) } else { self.base.clone() }
-    }
-    /// Can this be counted in elements?
-    fn natural(&self) -> bool {
-        self.elem.is_some() && self.off % self.size == 0 && self.terms.iter().all(|t| t.2.abs() == self.size)
+        if self.var.is_some() { (format!("&{}", self.base.0), UNARY) } else { self.base.clone() }
     }
     fn plain(&self) -> bool {
-        self.terms.is_empty() && self.off == 0
+        self.terms.is_empty() && self.off == 0 && self.note.is_empty()
     }
-    /// What the pointer from `pointer` points to; None for void.
-    pub fn points_to(&self) -> Option<&str> {
-        self.elem.as_deref().filter(|_| self.natural() || self.size == 1)
+    /// Whether `pointer` is one to something else than void.
+    pub fn typed(&self) -> bool {
+        self.array || self.var.is_some() && self.plain()
     }
 
+    /// Always counted in bytes: with both ways of counting the model forgets to multiply.
     pub fn pointer(&self) -> Text {
         if self.plain() {
             return self.start();
         }
-        let natural = self.natural();
         let mut s = paren(&self.start(), UNARY);
-        if !natural && self.size > 1 {
+        if self.var.is_some() {
             s = format!("(void *){s}");
         }
         for (i, wide, scale) in &self.terms {
             s += if *scale < 0 { " - " } else { " + " };
             s += &match scale.abs() {
-                n if n == 1 || natural => paren(i, MUL),
+                1 => paren(i, MUL),
                 n if *wide => format!("{} * {n}", paren(i, MUL)),
                 n => format!("(long){} * {n}", paren(i, UNARY)),
             };
         }
-        if self.off != 0 {
-            s += &format!(" {} {}", if self.off < 0 { '-' } else { '+' }, self.off.unsigned_abs() / if natural { self.size as u64 } else { 1 });
+        // A member at offset 0 is worth its name: `p = &q->next` is not `*p = q`.
+        if self.off != 0 || !self.note.is_empty() {
+            s += &format!(" {} {}", if self.off < 0 { '-' } else { '+' }, self.off.unsigned_abs());
             if !self.note.is_empty() {
                 s += &format!("/*{}*/", self.note);
             }
@@ -161,17 +138,8 @@ impl Addr {
 
     /// The object there, of scalar type `t`.
     pub fn object(&self, t: &str) -> Text {
-        let same = self.elem.as_deref() == Some(t);
-        if same && self.plain() && !self.array {
-            return if self.var { self.base.clone() } else { (format!("*{}", paren(&self.base, UNARY)), UNARY) };
-        }
-        if same && self.natural() && self.note.is_empty() {
-            let base = paren(&self.start(), POST);
-            match &self.terms[..] {
-                [] => return (format!("{base}[{}]", self.off / self.size), POST),
-                [(i, _, 1..)] if self.off == 0 => return (format!("{base}[{}]", i.0), POST),
-                _ => return (format!("*({})", self.pointer().0), UNARY),
-            }
+        if self.plain() && self.var.as_deref() == Some(t) {
+            return self.base.clone();
         }
         (format!("*({}){}", star(t), paren(&self.pointer(), UNARY)), UNARY)
     }

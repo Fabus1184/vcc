@@ -217,7 +217,7 @@ fn convert(v: Option<Val>, from: &Ty, to: &Ty) -> Option<Val> {
 
 fn rvalue(ty: Ty, v: Option<Val>) -> Ex {
     let low = match &v {
-        Some(Val::I(i)) if ty.pointee().is_some() => Low::Addr(Addr::new((format!("(void *){i}"), low::UNARY), &void())),
+        Some(Val::I(i)) if ty.pointee().is_some() => Low::Addr(Addr::new((format!("(void *){i}"), low::UNARY))),
         Some(Val::I(i)) => { let (s, p) = low::number(*i, &ty); Low::Text(s, p) }
         _ => Low::Text(String::new(), low::POST),
     };
@@ -231,8 +231,7 @@ impl Ex {
             return self;
         }
         let low = match &*self.ty.k {
-            K::Ptr(t) => Low::Addr(Addr::new((s, p), t)),
-            K::Rec(_) => Low::Addr(Addr::new((s, p), &void())),
+            K::Ptr(_) | K::Rec(_) => Low::Addr(Addr::new((s, p))),
             _ => Low::Text(s, p),
         };
         Ex { low, ..self }
@@ -243,7 +242,7 @@ impl Ex {
     fn place(&self) -> Addr {
         match &self.low {
             Low::Addr(a) => a.clone(),
-            Low::Text(s, p) => Addr::new((s.clone(), *p), &void()),
+            Low::Text(s, p) => Addr::new((s.clone(), *p)),
         }
     }
     /// The text of a value; for structs that of their address.
@@ -655,14 +654,12 @@ impl Parser {
             b.floats.push((name.to_string(), bytes));
         }
     }
-    /// A pointer that must point to exactly this.
-    fn pointer_to(&mut self, e: &Ex, t: &Ty) -> Text {
-        let text = e.text();
-        let want = low::scalar(t);
-        if matches!(e.v, Some(Val::I(_))) || matches!(&e.low, Low::Addr(a) if a.points_to() == want.as_deref()) {
-            return text;
+    /// A pointer that must be a `void *`.
+    fn untyped(e: &Ex) -> Text {
+        match &e.low {
+            Low::Addr(a) if a.typed() => (format!("(void *){}", low::paren(&e.text(), low::UNARY)), low::UNARY),
+            _ => e.text(),
         }
-        (format!("({}){}", low::scalar(&ptr(t.clone())).unwrap(), low::paren(&text, low::UNARY)), low::UNARY)
     }
 
     /// The storage unit of a bit-field, its type while calculating, and that type's bits.
@@ -701,7 +698,7 @@ impl Parser {
         if !low::pure(&a.pointer().0) {
             let t = self.temporary(at, "tmp", &ptr(void()))?;
             before = format!("{t} = {}, ", a.pointer().0);
-            a = Addr::new((t.to_string(), low::POST), &void());
+            a = Addr::new((t.to_string(), low::POST));
         }
         let ((u, wide, n), w, s) = (Self::unit(e, &a), e.bits.unwrap(), e.shift);
         let l = if n == 64 { "l" } else { "" };
@@ -1701,7 +1698,7 @@ impl Parser {
             let r = self.value(r);
             let size = p.size().unwrap_or(1);
             let text = match r.v {
-                _ if size == 1 || low::scalar(p).is_some() => low::paren(&r.text(), low::ASSIGN),
+                _ if size == 1 => low::paren(&r.text(), low::ASSIGN),
                 Some(Val::I(n)) => (n * size as i64).to_string(),
                 _ => format!("{} * {size}", low::paren(&self.to(&r, &long(true)), low::MUL)),
             };
@@ -1781,7 +1778,7 @@ impl Parser {
             None => None,
         };
         let mut side = |e: &Ex| match t.pointee() {
-            Some(p) => self.pointer_to(e, p),
+            Some(_) => Self::untyped(e),
             None => self.to(e, &t),
         };
         let (x, y) = (side(&a), side(&b));
@@ -1855,8 +1852,7 @@ impl Parser {
                         (Some(Val::I(x)), Some(Val::I(y))) if size > 0 => Some(Val::I((x - y) / size as i64)),
                         _ => None,
                     };
-                    let bytes = |e: &Ex| if size == 1 { e.text() } else { (format!("(void *){}", low::paren(&e.text(), low::UNARY)), low::UNARY) };
-                    let text = low::binary("-", 8, &bytes(&l), &bytes(&r));
+                    let text = low::binary("-", 8, &Self::untyped(&l), &Self::untyped(&r));
                     let text = if size > 1 { low::binary("/", 9, &text, &(size.to_string(), low::POST)) } else { text };
                     return Ok(rvalue(long(true), v).low(text));
                 }
@@ -2005,7 +2001,7 @@ impl Parser {
         if t.is_int() && e.ty.is_int() && low::scalar(&t.unqual()) != low::scalar(&e.ty) && !matches!(*t.k, K::Bool) && !text.0.starts_with(&format!("({})", low::scalar(&t.unqual()).unwrap())) {
             text = (format!("({}){}", low::scalar(&t.unqual()).unwrap(), low::paren(&text, low::UNARY)), low::UNARY);
         }
-        Ok(if t.pointee().is_some() && r.v.is_none() { r.addr(Addr::new(text, &void())) } else { r.low(text) })
+        Ok(if t.pointee().is_some() && r.v.is_none() { r.addr(Addr::new(text)) } else { r.low(text) })
     }
 
     fn unary(&mut self) -> Res<Ex> {
@@ -2129,9 +2125,9 @@ impl Parser {
                 return self.err_at(at, "arithmetic on a pointer to an incomplete type");
             }
             let size = t.size().unwrap_or(1) as i64;
-            if low::scalar(t).is_none() && size != 1 {
+            if size != 1 {
                 let code = format!("{} {}= {size}", lv.0, &op[..1]);
-                let mut to = Addr::new((code.clone(), low::ASSIGN), t);
+                let mut to = Addr::new((code.clone(), low::ASSIGN));
                 if after {
                     to.off = if op == "++" { -size } else { size };
                 }
@@ -2350,7 +2346,7 @@ impl Parser {
     fn string_object(&mut self, spelling: String, bytes: Vec<u8>, elem: Ty) -> Ex {
         let width = elem.size().unwrap();
         let t = ty(K::Array(elem, Some(bytes.len() as u64 / width)));
-        let place = Addr::new((spelling.clone(), low::POST), flat_element(&t));
+        let place = Addr::new((spelling.clone(), low::POST));
         let sym = if self.unevaluated > 0 {
             None
         } else if let Some(b) = self.body.as_mut() {
@@ -2420,7 +2416,7 @@ impl Parser {
                         return Ok(Ex { lval: true, ..rvalue(t, None).addr(place) });
                     }
                     place.base = (format!("({}, {})", code.join(", "), place.pointer().0), low::POST);
-                    place.var = false;
+                    place.var = None;
                     return Ok(Ex { lval: true, ..rvalue(t, None).addr(place) });
                 }
                 let mut d = Data::default();
@@ -3152,16 +3148,10 @@ fn places(source: &str, name: &str, t: &Ty, at: impl Fn(u64) -> String) -> Vec<S
         .filter_map(|(i, _)| {
             let rest = &source[i + start.len()..];
             let n = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-            // Elements of arrays of numbers are not counted in bytes.
-            if rest[n..].starts_with(['/', ')', ',']) { rest[..n].parse().ok() } else { None }
+            if rest[n..].starts_with(['/', ')', ',']) { rest[..n].parse().ok().filter(|&o| o > 0) } else { None }
         })
         .collect();
-    let bytes = low::Addr::variable(name, t).elem.is_none();
-    used.into_iter().filter(|_| bytes).map(|o| format!("    {}: {name} + {o}\n", at(o))).collect()
-}
-
-fn flat_element(t: &Ty) -> &Ty {
-    if let K::Array(e, _) = &*t.k { flat_element(e) } else { t }
+    used.into_iter().map(|o| format!("    {}: {name} + {o}\n", at(o))).collect()
 }
 
 fn one_line(t: &[CTok]) -> String {
