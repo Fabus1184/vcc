@@ -41,11 +41,11 @@ def fetch(name):
 
 
 def run(program, *args, folder=TESTS):
-    """Exit code and output in a sandbox: no network, no home."""
+    """Exit code and output in a sandbox: no network, no home, no API key."""
     try:
         r = subprocess.run(['timeout', '20', 'prlimit', '--as=2000000000', '--cpu=10', '--fsize=10000000', '--core=0',
-                            'bwrap', '--unshare-all', '--die-with-parent', '--ro-bind', '/usr', '/usr', '--symlink', 'usr/lib', '/lib',
-                            '--symlink', 'usr/lib', '/lib64', '--tmpfs', '/tmp', '--ro-bind', folder, '/tests', '--chdir', '/tests',
+                            'bwrap', '--clearenv', '--unshare-all', '--die-with-parent', '--ro-bind', '/usr', '/usr', '--symlink', 'usr/lib', '/lib',
+                            '--symlink', 'usr/lib64', '/lib64', '--tmpfs', '/tmp', '--ro-bind', folder, '/tests', '--chdir', '/tests',
                             '--ro-bind', program, '/prog', '/prog', *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
         return r.returncode, r.stdout
     except subprocess.TimeoutExpired:
@@ -74,6 +74,8 @@ def build(name, i, o):
     out.parent.mkdir(parents=True, exist_ok=True)
     out.unlink(missing_ok=True)
     r = subprocess.run([ROOT / 'target/release/vcc', *files, '-o', out, level, '--model', o.model, '--json', *o.vcc], capture_output=True, text=True, cwd=ROOT)
+    if r.stderr:  # with VCC_LOG
+        out.with_suffix(f'.{i}.log').write_text(r.stderr)
     try:
         j = json.loads(r.stdout)
     except ValueError:
@@ -108,6 +110,7 @@ def main():
     p.add_argument('-j', type=int, default=4, help='builds at the same time')
     p.add_argument('--model', default='deepseek/deepseek-v4.1-flash-1214')
     p.add_argument('--try', action='store_true', dest='dry', help='do not change the README')
+    p.add_argument('--need', type=int, default=0, metavar='N', help='fail with fewer than N right builds')
     p.add_argument('--costs', action='store_true', help='only show what all builds have cost')
     o, o.vcc = p.parse_known_args()
     if o.costs:
@@ -139,11 +142,14 @@ def main():
 
     new = row.sub(update, README.read_text())
     print('\n'.join(m[0] for m in row.finditer(new) if m[2] in names))
-    print(sum(r == 'right' for v in done.values() for r, _ in v), 'of', sum(map(len, done.values())), 'right')
+    good = sum(r == 'right' for v in done.values() for r, _ in v)
+    print(good, 'of', sum(map(len, done.values())), 'right')
     costs()
     if not o.dry:
         new = re.sub(r'(Every build is one `vcc` call with ).*?(, no cherry-picking)', rf'\1`{o.model}`\2', new)
         README.write_text(new)
+    if good < o.need:
+        sys.exit(f'only {good} right, {o.need} needed')
 
 
 main()

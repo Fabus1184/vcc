@@ -1,0 +1,48 @@
+name: Vibe check
+
+# Builds the small programs of the README's table through the model, for about $0.17.
+# Runs only for what the owner pushes to main or starts by hand. Pull requests never get here,
+# and GitHub gives no secrets to forks.
+on:
+  push:
+    branches: [main]
+    paths: [src/**, tests/*.c, tests/table.py, Cargo.*, .github/workflows/vibe.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vibe
+  cancel-in-progress: true
+
+jobs:
+  vibe:
+    if: github.repository == 'Fabus1184/vcc' && github.actor == 'Fabus1184' && github.triggering_actor == 'Fabus1184'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the sandbox
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: cargo build --release --locked
+      # Models have bad days: two wrong programs are allowed.
+      - name: Build and run the programs
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::notice::No ANTHROPIC_API_KEY secret, nothing was built"
+            exit 0
+          fi
+          set -o pipefail
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          python3 tests/table.py hello mandelbrot floats brainfuck lists mix numbers sort bits calc chess lisp \
+            --model claude-haiku-5-5 -n 1 -j 3 --need 10 --try | tee -a "$GITHUB_STEP_SUMMARY" || failed=1
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          exit "${failed:-0}"
