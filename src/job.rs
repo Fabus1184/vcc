@@ -135,7 +135,13 @@ impl Job {
 
     /// What a second look finds wrong, by a model that does not know who wrote it.
     fn mistakes(&mut self) -> Option<String> {
-        let mut chat = self.chat.fresh(self.proofreader.as_ref()?).ok()?;
+        let model = self.proofreader.as_ref()?;
+        let mut chat = self.chat.fresh(model).ok()?;
+        // Who is hired for finding mistakes gets some time for it: Sonnet found an overlooked
+        // one 2 of 8 times with low effort and 8 of 8 with medium, for 12% more.
+        if *model != self.chat.model && ["none", "low"].contains(&chat.effort.as_str()) {
+            chat.effort = "medium".into();
+        }
         chat.say("system", llm::SYSTEM);
         chat.say("user", &format!("{}\n\nProofread this translation of the function above:\n\n{}\n{PROOFREAD}", self.task.prompt, tidy(&self.reply, &self.task)));
         // Without an answer the code counts as good: the assembler took it.

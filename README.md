@@ -90,7 +90,8 @@ usage: vcc [options] file...
   --chat        show the exact conversation with the model
   --model ID    OpenRouter model, or claude-... from Anthropic (or $VCC_MODEL)
   --proofreader ID
-                another model for proofreading (or $VCC_PROOFREADER)
+                another model for proofreading, with at least medium
+                effort (or $VCC_PROOFREADER)
   --effort E    how hard the model thinks: none, low (default), medium, high
   --json        report on stdout as JSON, for other tools
   -O LEVEL      passed on to the model: -O0 (default), -O1, -O2, -O3, -Os, ...

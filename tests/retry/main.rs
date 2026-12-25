@@ -136,6 +136,7 @@ fn lets_another_model_proofread() {
     assert!(r.ok && r.asked.len() == 4, "{}", r.stderr);
     let models: Vec<bool> = r.asked.iter().map(|a| serde_json::from_str::<serde_json::Value>(a).unwrap()["model"] == "claude-sonnet-5-6").collect();
     assert_eq!(models, [false, true, false, true]);
+    assert!(r.asked[1].contains("medium") && !r.asked[2].contains("medium"));
     // Twice 0.25 and twice 10,000 tokens in and 2,000 out.
     assert!(r.stderr.contains("for $0.58"), "{}", r.stderr);
     let r = vcc("proofread-unknown", &["--proofreader", "claude-nope"], &[]);
