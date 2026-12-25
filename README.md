@@ -48,7 +48,7 @@ where structs and constants are resolved already: `node->next = head` becomes
 
 ## Does it work?
 
-Surprisingly often. By DeepSeek V4.1 Flash, no retries, no cherry-picking:
+Surprisingly often. Every build is one `vcc` call with DeepSeek V4.1 Flash, no cherry-picking:
 
 | | Functions | Right | Cost | Time | |
 |---|---:|---:|---:|---:|---|
