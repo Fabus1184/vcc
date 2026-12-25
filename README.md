@@ -4,10 +4,12 @@
 
 **The vibe C compiler.** A real toolchain with a language model where the code generator should be.
 
+[![CI](https://github.com/Fabus1184/vcc/actions/workflows/ci.yml/badge.svg)](https://github.com/Fabus1184/vcc/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/Rust-2021-b7410e?logo=rust&logoColor=white)
 ![Target](https://img.shields.io/badge/target-x86--64_Linux-2f6feb)
 ![Code generator](https://img.shields.io/badge/code_generator-DeepSeek_V4.1_Flash-6e40c9)
 ![Correctness](https://img.shields.io/badge/correct-usually-d29922)
+[![License: MIT](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 
 <img src="docs/demo.svg" alt="Terminal session: vcc compiles hello.c, reports an error in bad.c and compiles brainfuck.c" width="780">
 
@@ -214,3 +216,7 @@ programs with gcc and binutils, and runs the retry logic against a fake model.
 
 [Neurastheniacc](https://github.com/vivshaw/neurastheniacc) had a similar idea with a local
 model and WebAssembly.
+
+## License
+
+[MIT](LICENSE)

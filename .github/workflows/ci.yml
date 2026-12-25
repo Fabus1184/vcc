@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Offline tests only: no API key here, and nothing calls the model.
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the sandbox
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy bubblewrap
+          # Ubuntu does not let unprivileged programs create sandboxes by default.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Show versions
+        run: rustc --version; gcc --version | head -1; as --version | head -1; ldd --version | head -1
+      - run: cargo build --release --locked
+      - run: cargo test --locked --no-fail-fast

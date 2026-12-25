@@ -256,7 +256,7 @@ pub struct Output {
 pub fn preprocess(path: &Path, dirs: &[PathBuf], defs: &[String]) -> Res<Output> {
     let text = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut search: Vec<(PathBuf, bool)> = dirs.iter().map(|d| (d.clone(), false)).collect();
-    search.extend([OWN_DIR, "/usr/local/include", "/usr/include"].map(|d| (PathBuf::from(d), true)));
+    search.extend([OWN_DIR, "/usr/local/include", "/usr/include/x86_64-linux-gnu", "/usr/include"].map(|d| (PathBuf::from(d), true)));
     let file = |path: &Path, text: &str| File { path: path.into(), system: false, name: path.display().to_string().into(), dir: None, toks: lex(text, 1), pos: 0 };
     let mut pp = Pp {
         macros: HashMap::new(),
