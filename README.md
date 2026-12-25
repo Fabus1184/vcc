@@ -25,7 +25,7 @@
 - 🩹 **Self-healing.** Assembler errors and failed `--test` runs go back to the model.
 - 📈 **Gets better without updates.** Just pass a smarter `--model`.
 - 🚀 **Supports `-O3`.** By asking nicely.
-- 💸 **Transparent pricing.** `hello.c` compiles for $0.00006.
+- 💸 **Transparent pricing.** `hello.c` compiles for $0.00006 with the default model.
 - 📦 **No gcc, no LLVM, no binutils.** Own preprocessor, type checker, assembler and linker.
 - 🤖 **`--json`** for your other robots.
 - 🦀 **Written in Rust.**
@@ -49,24 +49,24 @@ where structs and constants are resolved already: `node->next = head` becomes
 
 ## Trust me bro benchmarks
 
-Surprisingly often. Every build is one `vcc` call with DeepSeek V4.1 Flash, no cherry-picking:
+Surprisingly often. Every build is one `vcc` call with `claude-haiku-5-5`, no cherry-picking:
 
 | | Functions | Right | Cost | Time | |
 |---|---:|---:|---:|---:|---|
-| [`hello`](tests/hello.c) | 1 | 10/10 | $0.00006 | 5 s | |
-| [`mandelbrot`](tests/mandelbrot.c) | 2 | 10/10 | $0.00082 | 24 s | |
-| [`floats`](tests/floats.c): Newton's method, conversions | 2 | 10/10 | $0.00077 | 21 s | |
-| [`brainfuck`](tests/brainfuck.c): an interpreter | 2 | 10/10 | $0.00076 | 27 s | |
-| [`lists`](tests/lists.c): linked list, `qsort` | 3 | 10/10 | $0.00080 | 23 s | |
-| [`mix`](tests/mix.c): recursion, structs, strings | 3 | 10/10 | $0.0014 | 43 s | |
-| [`numbers`](tests/numbers.c): primes, 50!, linear equations | 6 | 9/10 | $0.0044 | 62 s | |
-| [`sort`](tests/sort.c): four sorting algorithms | 7 | 10/10 | $0.0028 | 32 s | |
-| [`bits`](tests/bits.c): SHA-256, float matrices | 7 | 10/10 | $0.0051 | 79 s | |
-| [`calc`](tests/calc.c): parser, hash table | 13 | 10/10 | $0.0052 | 58 s | |
-| [`chess`](tests/chess.c): move generator | 13 | 9/10 | $0.0092 | 104 s | |
-| [`lisp`](tests/lisp.c): interpreter with closures | 31 | 10/10 | $0.0070 | 48 s | |
-| [cJSON](https://github.com/DaveGamble/cJSON), unmodified | 114 | 5/5 | $0.037 | 86 s | |
-| [Lua 5.4](https://www.lua.org), unmodified | 1,055 | 0/1 | $0.47 | 22 min | 🐛 runs scripts, gets them wrong |
+| [`hello`](tests/hello.c) | 1 | 10/10 | $0.00039 | 2 s | |
+| [`mandelbrot`](tests/mandelbrot.c) | 2 | 10/10 | $0.0032 | 13 s | |
+| [`floats`](tests/floats.c): Newton's method, conversions | 2 | 10/10 | $0.0033 | 15 s | |
+| [`brainfuck`](tests/brainfuck.c): an interpreter | 2 | 10/10 | $0.0026 | 16 s | |
+| [`lists`](tests/lists.c): linked list, `qsort` | 3 | 10/10 | $0.0041 | 16 s | |
+| [`mix`](tests/mix.c): recursion, structs, strings | 3 | 10/10 | $0.0043 | 16 s | |
+| [`numbers`](tests/numbers.c): primes, 50!, linear equations | 6 | 9/10 | $0.016 | 31 s | |
+| [`sort`](tests/sort.c): four sorting algorithms | 7 | 9/10 | $0.014 | 23 s | |
+| [`bits`](tests/bits.c): SHA-256, float matrices | 7 | 9/10 | $0.018 | 44 s | |
+| [`calc`](tests/calc.c): parser, hash table | 13 | 10/10 | $0.020 | 25 s | |
+| [`chess`](tests/chess.c): move generator | 13 | 8/10 | $0.029 | 40 s | |
+| [`lisp`](tests/lisp.c): interpreter with closures | 31 | 10/10 | $0.036 | 37 s | |
+| [cJSON](https://github.com/DaveGamble/cJSON), unmodified | 114 | 4/5 | $0.16 | 130 s | 🐛 crashes |
+| [Lua 5.4](https://www.lua.org), unmodified | 1,055 | 0/1 | $1.78 | 15 min | 🐛 starts, then trips over the syntax |
 
 The prompt was improved on these programs, so your own code may do worse. Do not ship this.
 
