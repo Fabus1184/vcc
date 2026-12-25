@@ -31,6 +31,8 @@ pub struct Job {
     pub verbose: bool,
     /// The model that proofreads the code, if any.
     pub proofreader: Option<String>,
+    /// Whether all attempts were rejected.
+    stuck: bool,
 }
 
 const PROOFREAD: &str = "Go through the C statement by statement and compare: is every statement there, are all loads and offsets right, is every register still valid where it is used, are widths, signs and conditions right? Harmless differences are fine. If the program behaves exactly as the C says, answer with the single word: correct\nOtherwise describe each mistake in one line, with the instruction that is wrong.";
@@ -39,7 +41,7 @@ impl Job {
     pub fn new(file: &str, task: Task, mut chat: Chat, verbose: bool, proofreader: Option<String>) -> Job {
         chat.say("system", llm::SYSTEM);
         chat.say("user", &task.prompt);
-        Job { file: file.into(), task, chat, asm: String::new(), reply: String::new(), cached: false, blames_source: None, verbose, proofreader }
+        Job { file: file.into(), task, chat, asm: String::new(), reply: String::new(), cached: false, blames_source: None, verbose, proofreader, stuck: false }
     }
 
     fn fail<T>(&self, m: &str) -> Res<T> {
@@ -56,7 +58,18 @@ impl Job {
                 return Ok(());
             }
         }
-        self.converse(false)
+        let mut result = self.converse(false);
+        if self.stuck {
+            // Its own mistakes in the conversation may be what misleads it.
+            warn!("starting over");
+            if self.verbose {
+                ui::say(&format!("{} {}: starting over with `{}'", ui::err(ui::YELLOW, "↻"), self.file, self.task.name));
+            }
+            self.chat.messages.truncate(2);
+            self.chat.thoughts.clear();
+            result = self.converse(false);
+        }
+        result
     }
 
     /// Ask until the assembler accepts the answer.
@@ -107,7 +120,10 @@ impl Job {
                     warn!(why = e, "keeping the code before the correction");
                     return Ok(());
                 }
-                Err(e) if tries == RETRIES => return self.fail(&format!("still broken after {} attempts:\n{e}", tries + 1)),
+                Err(e) if tries == RETRIES => {
+                    self.stuck = true;
+                    return self.fail(&format!("still broken after {} attempts:\n{e}", tries + 1));
+                }
                 Err(e) => {
                     info!(errors = e.lines().count(), first = e.lines().next(), "the assembler objects");
                     self.complain(&format!("The assembler rejected this:\n{e}\n\nAnswer with your complete corrected code."))
@@ -121,7 +137,7 @@ impl Job {
     fn mistakes(&mut self) -> Option<String> {
         let mut chat = self.chat.fresh(self.proofreader.as_ref()?).ok()?;
         chat.say("system", llm::SYSTEM);
-        chat.say("user", &format!("{}\n\nProofread this translation of the function above:\n\n{}\n{PROOFREAD}", self.task.prompt, with_label(strip_fence(&self.reply))));
+        chat.say("user", &format!("{}\n\nProofread this translation of the function above:\n\n{}\n{PROOFREAD}", self.task.prompt, tidy(&self.reply, &self.task)));
         // Without an answer the code counts as good: the assembler took it.
         let answer = info_span!("proofread").in_scope(|| chat.ask());
         self.chat.usage += chat.usage;
@@ -151,8 +167,7 @@ impl Job {
     fn check(&self, reply: &str) -> Res<String> {
         let name = &self.task.name;
         let drop = [".globl", ".global", ".type", ".size", ".file", ".ident", ".local"];
-        let text: String = strip_fence(reply).lines().filter(|l| !drop.iter().any(|d| l.trim_start().split_whitespace().next() == Some(d))).map(|l| format!("{l}\n")).collect();
-        let text = with_label(text);
+        let text: String = tidy(reply, &self.task).lines().filter(|l| !drop.iter().any(|d| l.trim_start().split_whitespace().next() == Some(d))).map(|l| format!("{l}\n")).collect();
         let mut errors = vec![];
         for (n, line) in text.lines().enumerate() {
             let code = line.split('#').next().unwrap();
@@ -220,7 +235,7 @@ impl Job {
 
     pub fn remember(&self) {
         let path = self.path();
-        if self.cached && path.exists() {
+        if self.asm.is_empty() || self.cached && path.exists() {
             return;
         }
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
@@ -291,9 +306,28 @@ fn width(op: &str, operands: &[String]) -> Option<i64> {
     register.and_then(|r| if let asm::Class::Gp(n) = r.class { Some(n as i64) } else { None }).or(suffix(op.chars().last()))
 }
 
-/// Forgetting the first label is by far the most common mistake, and has a single right answer.
-fn with_label(text: String) -> String {
-    if text.contains(".Lbody") { text } else { format!(".Lbody:\n{text}") }
+/// Slips with a single right answer: a missing first label, words before it, and a variable
+/// of the stack frame written like a global one.
+fn tidy(reply: &str, task: &Task) -> String {
+    let text = strip_fence(reply);
+    let before = |n: usize| text.lines().take(n).map(|l| format!("{l}\n")).collect::<String>();
+    let mut text = match text.lines().position(|l| l.trim_start().starts_with(".Lbody:")) {
+        // What the assembler understands is not chatter.
+        Some(n) if asm::assemble("chatter", &before(n)).is_err() => text.lines().skip(n).map(|l| format!("{l}\n")).collect(),
+        _ if text.contains(".Lbody") => text,
+        _ => format!(".Lbody:\n{text}"),
+    };
+    for r in task.frame.iter().filter(|r| r.scalar && !task.symbols.contains(&r.name)) {
+        let global = format!("{}(%rip)", r.name);
+        let mut from = 0;
+        while let Some(i) = text[from..].find(&global).map(|i| from + i) {
+            let whole = !text[..i].ends_with(|c: char| c.is_alphanumeric() || "_.$".contains(c));
+            let place = if whole { format!("{}(%rbp)", r.at) } else { global.clone() };
+            text.replace_range(i..i + global.len(), &place);
+            from = i + place.len();
+        }
+    }
+    text
 }
 
 /// Models like Markdown even when told not to.

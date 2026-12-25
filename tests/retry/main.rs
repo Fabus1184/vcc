@@ -328,8 +328,40 @@ fn gives_up_without_writing_a_program() {
     let r = vcc("blames", &["--test", "$PROG"], &[&returns(1), "error: main returns 1"]);
     assert!(!r.ok && r.stderr.contains("blames the C source: main returns 1"), "{}", r.stderr);
     let bad = ".Lbody: frob\n";
-    let r = vcc("asm-giveup", &[], &[bad, bad, bad, bad]);
-    assert!(!r.ok && r.stderr.contains("after 4 attempts"), "{}", r.stderr);
+    let r = vcc("asm-giveup", &[], &[bad; 8]);
+    assert!(!r.ok && r.asked.len() == 8 && r.stderr.contains("after 4 attempts"), "{}", r.stderr);
+}
+
+#[test]
+fn starts_over_when_stuck() {
+    let bad = ".Lbody: frob\n";
+    let good = returns(0);
+    let r = vcc("stuck", &[], &[bad, bad, bad, bad, &good]);
+    assert!(r.ok && r.asked[3].contains("frob") && !r.asked[4].contains("frob"), "{}", r.stderr);
+}
+
+/// One function that fails does not make the others cost again.
+#[test]
+fn keeps_good_functions_of_failed_builds() {
+    let source = "int f(void) { return 1; }\n";
+    let r = vcc_on(source, "keep", &["-c", "--cache"], &[&returns(1)]);
+    assert!(r.ok, "{}", r.stderr);
+    let entries = |r: &Run| std::fs::read_dir(r.dir.join("cache")).map_or(0, |d| d.count());
+    assert_eq!(entries(&r), 1);
+    // f and main ask in any order; the bad answer fits neither.
+    let r = vcc_on("int f(void) { return 1; }\nint g(void) { return 1; }\n", "keep-failed", &["-c", "--cache"], &[&returns(1), CUT_OFF, CUT_OFF, CUT_OFF, CUT_OFF]);
+    assert!(!r.ok && entries(&r) == 1, "{} {}", entries(&r), r.stderr);
+}
+
+/// Slips that have a single right answer cost no second call.
+#[test]
+fn tidies_answers() {
+    let source = "int get(int *); int other; int main(void) { int a = 1; get(&a); return a + other; }\n";
+    let answer = "At -O0, keep a in its place:\n\n.Lbody:\n movl $1, a(%rip)\n leaq a(%rip), %rdi\n call get\n movl a(%rip), %eax\n addl other(%rip), %eax\n jmp .Lreturn\n";
+    let r = vcc_on(source, "tidy", &["-S"], &[answer]);
+    assert!(r.ok && r.asked.len() == 1, "{}", r.stderr);
+    let out = std::fs::read_to_string(r.dir.join("prog")).unwrap();
+    assert!(out.contains("movl $1, -4(%rbp)") && out.contains("leaq -4(%rbp), %rdi") && out.contains("addl other(%rip)") && !out.contains(" a(%rip)"), "{out}");
 }
 
 #[test]

@@ -215,7 +215,12 @@ fn build(o: &Opts, units: &mut Vec<Unit>, jobs: &mut Vec<Job>) -> Res<()> {
         return Ok(());
     }
 
-    job::each("vibing", jobs, |j| j.start(o.cache))?;
+    let vibed = job::each("vibing", jobs, |j| j.start(o.cache));
+    if o.cache && vibed.is_err() {
+        // The next build need not pay for the good ones again.
+        jobs.iter().for_each(|j| j.remember());
+    }
+    vibed?;
     let output = |f: &str, ext: &str| o.output.clone().unwrap_or_else(|| file_name(f, ext));
     if o.stop == Some('S') {
         for u in units.iter() {
