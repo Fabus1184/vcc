@@ -28,7 +28,7 @@
 <text x="396" y="102.0" class="s" style="fill:#8b949e">one call per</text>
 <text x="396" y="115.0" class="s" style="fill:#8b949e">function</text>
 <path d="M660 95V62Q660 52 650 52H506Q496 52 496 62V89" fill="none" stroke="#ff7b72" stroke-width="1.5" marker-end="url(#r)" stroke-dasharray="5 4"/>
-<text x="578" y="42" class="s" style="fill:#ff7b72">errors, up to 3 times</text>
+<text x="578" y="42" class="s" style="fill:#ff7b72">errors and proofreading, up to 3 times</text>
 <path d="M303 153V188Q303 198 313 198H650Q660 198 660 188V159" fill="none" stroke="#8b949e" stroke-width="1.5" marker-end="url(#a)"/>
 <text x="481" y="217" class="s" style="fill:#8b949e">global data, stack slots, entry and exit code</text>
 </svg>

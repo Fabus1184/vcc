@@ -25,7 +25,7 @@
 - 🩹 **Self-healing.** Assembler errors and failed `--test` runs go back to the model.
 - 📈 **Gets better without updates.** Just pass a smarter `--model`.
 - 🚀 **Supports `-O3`.** By asking nicely.
-- 💸 **Transparent pricing.** `hello.c` compiles for $0.00005.
+- 💸 **Transparent pricing.** `hello.c` compiles for $0.00006.
 - 📦 **No gcc, no LLVM, no binutils.** Own preprocessor, type checker, assembler and linker.
 - 🤖 **`--json`** for your other robots.
 - 🦀 **Written in Rust.**
@@ -41,7 +41,7 @@ Needs x86-64 Linux and an [OpenRouter](https://openrouter.ai) key. [Build it](CO
 
 ## How it works
 
-<img src="docs/how.svg" alt="foo.c goes through the preprocessor, type checker, language model, assembler and linker to a.out. Assembler errors go back to the language model." width="880">
+<img src="docs/how.svg" alt="foo.c goes through the preprocessor, type checker, language model, assembler and linker to a.out. Assembler errors go back to the language model, and so does what the proofreader finds." width="880">
 
 Everything with one right answer is computed. The rest is vibes. The model gets low-level C,
 where structs and constants are resolved already: `node->next = head` becomes
@@ -53,20 +53,20 @@ Surprisingly often. Every build is one `vcc` call with DeepSeek V4.1 Flash, no c
 
 | | Functions | Right | Cost | Time | |
 |---|---:|---:|---:|---:|---|
-| [`hello`](tests/hello.c) | 1 | 10/10 | $0.00005 | 2 s | |
-| [`mandelbrot`](tests/mandelbrot.c) | 2 | 10/10 | $0.00055 | 12 s | |
-| [`floats`](tests/floats.c): Newton's method, conversions | 2 | 10/10 | $0.00066 | 15 s | |
-| [`brainfuck`](tests/brainfuck.c): an interpreter | 2 | 10/10 | $0.00049 | 17 s | |
-| [`lists`](tests/lists.c): linked list, `qsort` | 3 | 10/10 | $0.00056 | 13 s | |
-| [`mix`](tests/mix.c): recursion, structs, strings | 3 | 10/10 | $0.00087 | 23 s | |
-| [`numbers`](tests/numbers.c): primes, 50!, linear equations | 6 | 10/10 | $0.0030 | 32 s | |
-| [`sort`](tests/sort.c): four sorting algorithms | 7 | 10/10 | $0.0020 | 18 s | |
-| [`bits`](tests/bits.c): SHA-256, float matrices | 7 | 9/10 | $0.0030 | 34 s | |
-| [`calc`](tests/calc.c): parser, hash table | 13 | 9/10 | $0.0033 | 25 s | |
-| [`chess`](tests/chess.c): move generator | 13 | 9/10 | $0.0056 | 39 s | |
-| [`lisp`](tests/lisp.c): interpreter with closures | 31 | 7/10 | $0.0050 | 26 s | |
-| [cJSON](https://github.com/DaveGamble/cJSON), unmodified | 114 | 3/5 | $0.023 | 41 s | 🐛 the other two crash |
-| [Lua 5.4](https://www.lua.org), unmodified | 1,055 | 0/1 | $0.27 | 6 min | 🐛 compiles, crashes on startup |
+| [`hello`](tests/hello.c) | 1 | 10/10 | $0.00006 | 5 s | |
+| [`mandelbrot`](tests/mandelbrot.c) | 2 | 10/10 | $0.00082 | 24 s | |
+| [`floats`](tests/floats.c): Newton's method, conversions | 2 | 10/10 | $0.00077 | 21 s | |
+| [`brainfuck`](tests/brainfuck.c): an interpreter | 2 | 10/10 | $0.00076 | 27 s | |
+| [`lists`](tests/lists.c): linked list, `qsort` | 3 | 10/10 | $0.00080 | 23 s | |
+| [`mix`](tests/mix.c): recursion, structs, strings | 3 | 10/10 | $0.0014 | 43 s | |
+| [`numbers`](tests/numbers.c): primes, 50!, linear equations | 6 | 9/10 | $0.0044 | 62 s | |
+| [`sort`](tests/sort.c): four sorting algorithms | 7 | 10/10 | $0.0028 | 32 s | |
+| [`bits`](tests/bits.c): SHA-256, float matrices | 7 | 10/10 | $0.0051 | 79 s | |
+| [`calc`](tests/calc.c): parser, hash table | 13 | 10/10 | $0.0052 | 58 s | |
+| [`chess`](tests/chess.c): move generator | 13 | 9/10 | $0.0092 | 104 s | |
+| [`lisp`](tests/lisp.c): interpreter with closures | 31 | 10/10 | $0.0070 | 48 s | |
+| [cJSON](https://github.com/DaveGamble/cJSON), unmodified | 114 | 5/5 | $0.037 | 86 s | |
+| [Lua 5.4](https://www.lua.org), unmodified | 1,055 | 0/1 | $0.47 | 22 min | 🐛 runs scripts, gets them wrong |
 
 The prompt was improved on these programs, so your own code may do worse. Do not ship this.
 
