@@ -29,7 +29,7 @@ fail=0
 for log in "$tmp"/*.log; do
     id=$(basename "$log" .log)
     if [ -e "$tmp/$id.ok" ]; then echo "ok   $id"; else echo "FAIL $id"; fail=1; fi
-    grep -v 'all builds so far' "$log" | sed 's/^/       /'
+    sed 's/^/       /; s/ · [^·]* spent so far//' "$log"
 done
 ../vcc --costs | tail -1
 exit $fail

@@ -94,6 +94,19 @@ fn rejects_bad_c() {
     }
 }
 
+#[test]
+fn points_at_the_mistake() {
+    let d = dir("caret");
+    for (source, want) in [
+        ("int f(void) {\n\treturn 1 + nope;\n}\n", "t.c:2: error: `nope' is not declared\n    return 1 + nope;\n               ^~~~\n"),
+        ("#define M nope\nint f(void) { return M; }\n", "    int f(void) { return M; }\n"),
+    ] {
+        std::fs::write(d.join("t.c"), source).unwrap();
+        let (ok, _, err) = run(&d, VCC, &["--prompts", "t.c"]);
+        assert!(!ok && err.ends_with(want), "{err}");
+    }
+}
+
 /// Valid code that is easy to get wrong.
 #[test]
 fn accepts_good_c() {

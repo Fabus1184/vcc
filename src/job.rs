@@ -3,6 +3,7 @@ use crate::asm;
 use crate::cc::Task;
 use crate::elf::{Place, WRITE};
 use crate::llm::{self, Chat};
+use crate::ui;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -82,7 +83,8 @@ impl Job {
 
     fn complain(&mut self, message: &str) {
         if self.verbose {
-            eprintln!("vcc: {}: function `{}': retrying:\n{message}\n", self.file, self.task.name);
+            let text: Vec<String> = message.lines().map(|l| ui::err(ui::DIM, &format!("  {l}"))).collect();
+            ui::say(&format!("{} {}: asking again about `{}'\n{}", ui::err(ui::YELLOW, "↻"), self.file, self.task.name, text.join("\n")));
         }
         self.chat.say("user", message);
     }
@@ -169,7 +171,7 @@ impl Job {
             .and_then(|_| std::fs::write(&tmp, json!({"key": self.key(), "reply": self.reply}).to_string()))
             .and_then(|_| std::fs::rename(&tmp, &path));
         if let Err(e) = r {
-            eprintln!("vcc: warning: could not write the cache: {e}");
+            ui::warn(&format!("could not write the cache: {e}"));
         }
     }
 
@@ -189,19 +191,24 @@ fn strip_fence(s: &str) -> String {
 }
 
 /// Run something on every job, a few at a time. All errors are collected.
-pub fn each(jobs: &mut [Job], f: impl Fn(&mut Job) -> Res<()> + Sync) -> Res<()> {
+pub fn each(what: &str, jobs: &mut [Job], f: impl Fn(&mut Job) -> Res<()> + Sync) -> Res<()> {
     let queue = std::sync::Mutex::new(jobs.iter_mut());
     let errors = std::sync::Mutex::new(vec![]);
-    std::thread::scope(|s| {
+    let total = queue.lock().unwrap().len();
+    ui::Progress::during(what, total, |progress| std::thread::scope(|s| {
         for _ in 0..16 {
             s.spawn(|| loop {
                 let Some(job) = queue.lock().unwrap().next() else { return };
-                if let Err(e) = f(job) {
+                let name = job.task.name.clone();
+                progress.begin(&name);
+                let result = f(job);
+                progress.end(&name);
+                if let Err(e) = result {
                     errors.lock().unwrap().push(e);
                 }
             });
         }
-    });
+    }));
     let errors = errors.into_inner().unwrap();
     if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }

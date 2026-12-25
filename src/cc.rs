@@ -273,7 +273,21 @@ impl Parser {
 
     fn place(&self, i: usize, kind: &str, msg: &str) -> String {
         let Some(t) = self.t.get(i).or(self.t.last()) else { return format!("{kind}: {msg}") };
-        let line = std::fs::read(&*t.file).ok().and_then(|b| String::from_utf8_lossy(&b).lines().nth(t.line as usize - 1).map(|l| format!("\n    {}", l.trim())));
+        let show = |l: &str| {
+            let code = l.trim_start();
+            // Point at the token, if it is there and did not come out of a macro.
+            let (mut col, mut caret) = (0, String::new());
+            for (at, c) in l.char_indices() {
+                if col == t.col && l[at..].starts_with(&*t.text) && l.len() - at <= code.len() {
+                    let before: String = l[l.len() - code.len()..at].chars().map(|c| if c == '\t' { c } else { ' ' }).collect();
+                    caret = format!("\n    {before}^{}", "~".repeat(t.text.chars().count() - 1));
+                    break;
+                }
+                col += if c == '\t' { 4 } else { 1 };
+            }
+            format!("\n    {}{caret}", code.trim_end())
+        };
+        let line = std::fs::read(&*t.file).ok().and_then(|b| String::from_utf8_lossy(&b).lines().nth(t.line as usize - 1).map(show));
         format!("{}:{}: {kind}: {msg}{}", t.file, t.line, line.unwrap_or_default())
     }
     fn err<T>(&self, msg: impl AsRef<str>) -> Res<T> {

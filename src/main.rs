@@ -10,6 +10,7 @@ mod llm;
 mod pp;
 mod sandbox;
 mod types;
+mod ui;
 
 use job::Job;
 use std::path::{Path, PathBuf};
@@ -153,7 +154,7 @@ fn build(o: &Opts, units: &mut Vec<Unit>, jobs: &mut Vec<Job>) -> Res<()> {
     // Everything that can go wrong for free goes first.
     for f in o.files.iter().filter(|f| f.ends_with(".c")) {
         let pp = pp::preprocess(Path::new(f), &o.dirs, &o.defs)?;
-        pp.warnings.iter().for_each(|w| eprintln!("{w}"));
+        pp.warnings.iter().for_each(|w| ui::warn(w));
         if o.stop == Some('E') {
             match &o.output {
                 Some(p) => write(p, pp.text.as_bytes())?,
@@ -162,11 +163,11 @@ fn build(o: &Opts, units: &mut Vec<Unit>, jobs: &mut Vec<Job>) -> Res<()> {
             continue;
         }
         let module = cc::compile(pp.tokens)?;
-        module.warnings.iter().for_each(|w| eprintln!("{w}"));
+        module.warnings.iter().for_each(|w| ui::warn(w));
         let first = jobs.len();
         for task in module.funcs {
             if o.prompts {
-                println!("===== {f}: {} =====\n{}", task.name, task.prompt);
+                println!("{}\n", ui::headings(&format!("===== {f}: {} =====\n{}", task.name, task.prompt), ui::out));
                 continue;
             }
             let chat = llm::Chat {
@@ -186,7 +187,7 @@ fn build(o: &Opts, units: &mut Vec<Unit>, jobs: &mut Vec<Job>) -> Res<()> {
         return Ok(());
     }
 
-    job::each(jobs, |j| j.start(o.cache))?;
+    job::each("vibing", jobs, |j| j.start(o.cache))?;
     let output = |f: &str, ext: &str| o.output.clone().unwrap_or_else(|| file_name(f, ext));
     if o.stop == Some('S') {
         for u in units.iter() {
@@ -229,7 +230,7 @@ fn link_and_test(o: &Opts, units: &[Unit], jobs: &mut [Job]) -> Res<Vec<u8>> {
     loop {
         let objs = objects(o, units, jobs)?;
         let exe = link::link(&objs, &libs).map_err(|e| e.message(&objs))?;
-        let Some(report) = o.test.as_ref().map(|t| sandbox::test(t, &exe)).transpose()?.flatten() else { return Ok(exe) };
+        let Some(report) = o.test.as_ref().map(|t| ui::Progress::during("testing", 1, |_| sandbox::test(t, &exe))).transpose()?.flatten() else { return Ok(exe) };
         // Whatever is cached for these functions is under suspicion now.
         if o.cache {
             jobs.iter().for_each(|j| j.forget());
@@ -239,7 +240,7 @@ fn link_and_test(o: &Opts, units: &[Unit], jobs: &mut [Job]) -> Res<Vec<u8>> {
             return Err(format!("the test still fails after {round} rounds of corrections:\n{report}"));
         }
         round += 1;
-        job::each(jobs, |j| j.reconsider(&report))?;
+        job::each("fixing", jobs, |j| j.reconsider(&report))?;
         if jobs.iter().zip(&before).all(|(j, b)| j.asm == *b) {
             let blame: String = jobs.iter().filter_map(|j| Some(format!("\nfunction `{}': the model blames the C source: {}", j.task.name, j.blames_source.as_ref()?))).collect();
             return Err(format!("the test fails, but the model stands by every function:\n{report}{blame}"));
@@ -252,7 +253,7 @@ fn main() -> ExitCode {
         Ok(Some(o)) => o,
         Ok(None) => return ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("vcc: error: {e}");
+            ui::error(&e);
             return ExitCode::from(2);
         }
     };
@@ -260,29 +261,49 @@ fn main() -> ExitCode {
     let (mut units, mut jobs) = (vec![], vec![]);
     let result = build(&o, &mut units, &mut jobs);
     if o.chat {
-        jobs.iter().for_each(|j| eprintln!("===== {}: {} =====\n{}", j.file, j.task.name, j.chat.transcript()));
+        jobs.iter().for_each(|j| ui::say(&ui::headings(&format!("===== {}: {} =====\n{}", j.file, j.task.name, j.chat.transcript()), ui::err)));
     }
     if let Err(e) = &result {
-        eprintln!("vcc: error: {e}");
+        ui::error(e);
     }
     let mut sum = llm::Usage::default();
-    for u in &units {
-        let mine = &jobs[u.jobs.clone()];
-        let mut x = llm::Usage::default();
-        mine.iter().for_each(|j| x += j.chat.usage);
-        if !mine.is_empty() {
-            let plural = |n: usize| if n == 1 { "" } else { "s" };
-            let cached = if o.cache { format!(" ({} cached)", mine.iter().filter(|j| j.cached).count()) } else { String::new() };
-            eprintln!(
-                "vcc: {}: {} function{}{cached}, {} model call{}, {} tokens in, {} out, ${:.5}",
-                u.file, mine.len(), plural(mine.len()), x.calls, plural(x.calls as usize), x.tokens_in, x.tokens_out, x.cost
-            );
-        }
-        sum += x;
+    jobs.iter().for_each(|j| sum += j.chat.usage);
+    let time = format!("{:.1}s", start.elapsed().as_secs_f64());
+    let mut details = vec![];
+    if result.is_err() {
+        details.push(format!("failed after {time} and {}", ui::money(sum.cost)));
+    } else if !jobs.is_empty() {
+        let cached = if o.cache { format!(" ({} cached)", jobs.iter().filter(|j| j.cached).count()) } else { String::new() };
+        let tested = if o.test.is_some() { format!(", {}", ui::err(ui::GREEN, "test passed")) } else { String::new() };
+        let (from, to) = names(&o, &units);
+        ui::say(&format!(
+            "✨ {} {} {}  {}{cached} in {time} for {}{tested}",
+            ui::err(ui::BOLD, &from),
+            ui::err(ui::DIM, "→"),
+            ui::err(ui::GREEN, &to),
+            ui::count(jobs.len(), "function"),
+            ui::money(sum.cost)
+        ));
     }
     if sum.calls > 0 {
-        let t = llm::total();
-        eprintln!("vcc: this build {:.1}s and ${:.5}, all builds so far ${:.5} ({} calls)", start.elapsed().as_secs_f64(), sum.cost, t.cost, t.calls);
+        details.push(ui::count(sum.calls as usize, "model call"));
+        details.push(format!("{} tokens in, {} out", ui::short(sum.tokens_in), ui::short(sum.tokens_out)));
+        details.push(format!("{} spent so far", ui::money(llm::total().cost)));
+        ui::say(&ui::err(ui::DIM, &format!("   {}", details.join(" · "))));
     }
     if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// What was compiled into what, for the summary.
+fn names(o: &Opts, units: &[Unit]) -> (String, String) {
+    let from = if units.len() > 3 { ui::count(units.len(), "file") } else { units.iter().map(|u| u.file.as_str()).collect::<Vec<_>>().join(", ") };
+    let to = match (&o.output, o.stop) {
+        (Some(p), _) => p.display().to_string(),
+        (None, None) => "a.out".into(),
+        (None, Some(ext)) => {
+            let ext = if ext == 'S' { "s" } else { "o" };
+            if units.len() == 1 { file_name(&units[0].file, ext).display().to_string() } else { format!("*.{ext}") }
+        }
+    };
+    (from, to)
 }

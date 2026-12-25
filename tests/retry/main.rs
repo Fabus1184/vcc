@@ -74,7 +74,7 @@ fn assembler_errors_go_back() {
     assert!(r.asked[1].contains("unknown instruction `frob'"));
     let ledger = std::fs::read_to_string(r.dir.join("costs.jsonl")).unwrap();
     assert_eq!(ledger.lines().count(), 2);
-    assert!(r.stderr.contains("$0.50000"), "{}", r.stderr);
+    assert!(r.stderr.contains("for $0.50") && r.stderr.contains("2 model calls") && !r.stderr.contains('\x1b'), "{}", r.stderr);
 }
 
 #[test]
@@ -172,7 +172,7 @@ fn remembers_functions() {
         (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
     };
     let (ok, err) = again(&["--cache"]);
-    assert!(ok && err.contains("1 function (1 cached), 0 model calls"), "{err}");
+    assert!(ok && err.contains("1 function (1 cached) in") && err.contains("for $0\n") && !err.contains("model call"), "{err}");
     assert_eq!(Command::new(r.dir.join("prog2")).status().unwrap().code(), Some(3));
     // Nor is anything reused without it, or with other options.
     assert!(!again(&[]).0);

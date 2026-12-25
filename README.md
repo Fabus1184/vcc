@@ -9,7 +9,7 @@
 ![Correctness](https://img.shields.io/badge/correct-usually-d29922)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 
-<img src="docs/demo.svg" alt="Terminal session: vcc compiles hello.c, reports an error in bad.c and compiles brainfuck.c" width="780">
+<img src="docs/demo.svg" alt="Terminal session: vcc compiles hello.c, points at an error in bad.c and compiles calc.c" width="780">
 
 </div>
 
@@ -32,13 +32,8 @@ target/release/vcc tests/hello.c -o hello && ./hello
 
 ```mermaid
 flowchart LR
-    C([foo.c]) --> PP[Preprocessor] --> FE[Type checker]
-    FE -->|each function| M{{Language model}}
-    M --> AS[Assembler]
-    AS -->|errors| M
-    FE -->|global data| AS
-    AS --> LD[Linker] --> X([a.out])
-    style M fill:#6e40c9,color:#fff,stroke:#6e40c9
+    A[Preprocessor] --> B[Type checker] --> C[Language model] --> D[Assembler] --> E[Linker]
+    style C fill:#8250df,stroke:#8250df,color:#fff
 ```
 
 vcc computes everything that has one right answer: types, layouts, constants, global data,

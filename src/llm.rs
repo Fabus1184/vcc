@@ -141,7 +141,7 @@ fn record(file: &str, model: &str, u: Usage) {
         "tokens_out": u.tokens_out, "cost": u.cost, "seconds": (u.seconds * 10.0).round() / 10.0});
     let r = std::fs::OpenOptions::new().create(true).append(true).open(ledger()).and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
     if let Err(e) = r {
-        eprintln!("vcc: warning: could not log the cost to {}: {e}", ledger().display());
+        crate::ui::warn(&format!("could not log the cost to {}: {e}", ledger().display()));
     }
 }
 
@@ -177,18 +177,20 @@ pub fn total() -> Usage {
 
 /// The table behind `vcc --costs`.
 pub fn overview() -> String {
+    use crate::ui::{out, BOLD, DIM};
     let all = entries();
-    let mut out = String::new();
-    let mut row = |name: &str, u: &Usage| {
-        out += &format!("{name:<40} {:>6} {:>11} {:>11} {:>11}\n", u.calls, u.tokens_in, u.tokens_out, format!("${:.5}", u.cost));
-    };
-    for by_day in [true, false] {
+    let row = |name: &str, calls: &str, tokens_in: &str, tokens_out: &str, cost: &str| format!("{name:<40} {calls:>6} {tokens_in:>11} {tokens_out:>11} {cost:>11}");
+    let usage = |name: &str, u: &Usage| row(name, &u.calls.to_string(), &u.tokens_in.to_string(), &u.tokens_out.to_string(), &format!("${:.5}", u.cost));
+    let mut lines = vec![];
+    for title in ["day", "model"] {
         let mut groups: std::collections::BTreeMap<&str, Usage> = Default::default();
         for (day, model, u) in &all {
-            *groups.entry(if by_day { day } else { model }).or_default() += *u;
+            *groups.entry(if title == "day" { day } else { model }).or_default() += *u;
         }
-        groups.iter().for_each(|(k, u)| row(k, u));
+        lines.push(out(DIM, &row(title, "calls", "tokens in", "tokens out", "cost")));
+        lines.extend(groups.iter().map(|(k, u)| usage(k, u)));
+        lines.push(String::new());
     }
-    row("total", &total());
-    format!("{:<40} {:>6} {:>11} {:>11} {:>11}\n{out}", "", "calls", "tokens in", "tokens out", "cost")
+    lines.push(out(BOLD, &usage("total", &total())));
+    lines.join("\n") + "\n"
 }
