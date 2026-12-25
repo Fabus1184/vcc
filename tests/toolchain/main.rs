@@ -45,6 +45,19 @@ fn same_as_gas(asm: &Path) {
     assert_eq!(a.len(), b.len());
 }
 
+/// Newer than some versions of as.
+#[test]
+fn base64() {
+    let d = dir("base64");
+    let dump = |name: &str, text: &str| {
+        let f = d.join(name);
+        std::fs::write(&f, format!(".data\n{text}\n")).unwrap();
+        ok(VCC, &["-c", s(&f), "-o", s(&f.with_extension("o"))]);
+        ok("objdump", &["-s", "-j", ".data", s(&f.with_extension("o"))]).lines().skip(3).collect::<Vec<_>>().join("\n")
+    };
+    assert_eq!(dump("a.s", ".base64 \"IAwKDQkLAA==\", \"/+8B\""), dump("b.s", ".byte 32, 12, 10, 13, 9, 11, 0, 255, 239, 1"));
+}
+
 /// gcc's output for every test program, assembled and linked by vcc, must run correctly.
 #[test]
 fn builds_gcc_output() {

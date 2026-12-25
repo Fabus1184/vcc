@@ -1,7 +1,9 @@
 //! Everything vcc says on the terminal. Text is the same with and without colour;
 //! colour and the progress line only appear when a person is watching.
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,37 +32,77 @@ pub fn out(code: &str, text: &str) -> String {
     style(*OUT, code, text)
 }
 
+/// With --json nothing goes to stderr, and messages wait here for the report.
+static JSON: AtomicBool = AtomicBool::new(false);
+static MESSAGES: Mutex<Vec<(&str, String)>> = Mutex::new(vec![]);
+
+pub fn use_json() {
+    JSON.store(true, Relaxed);
+}
+fn json_only() -> bool {
+    JSON.load(Relaxed)
+}
+
 /// Keeps messages and the progress line from mixing.
 static LINE: Mutex<()> = Mutex::new(());
 
 /// Print to stderr, above the progress line if there is one.
 pub fn say(text: &str) {
+    if json_only() {
+        return;
+    }
     let _guard = LINE.lock().unwrap();
     let clear = if *ERR { "\r\x1b[K" } else { "" };
     let _ = std::io::stderr().write_all(format!("{clear}{text}\n").as_bytes());
 }
 
 pub fn warn(message: &str) {
-    say(&diagnostic("warning", message));
+    report("warning", message);
 }
 pub fn error(message: &str) {
-    say(&diagnostic("error", message));
+    report("error", message);
+}
+fn report(kind: &'static str, message: &str) {
+    if json_only() {
+        MESSAGES.lock().unwrap().push((kind, message.into()));
+    } else {
+        say(&diagnostic(kind, message));
+    }
+}
+
+/// `file:12: error: text` -> file:12, error, text
+fn located(line: &str) -> Option<(&str, &str, &str)> {
+    let (place, kind, rest) = ["error", "Error", "warning"].iter().find_map(|k| line.split_once(&format!(": {k}: ")).map(|(a, b)| (a, *k, b)))?;
+    place.rsplit_once(':')?.1.parse::<u32>().ok()?;
+    Some((place, kind, rest))
+}
+
+/// All errors or warnings so far. Lines without a place of their own explain the one before.
+pub fn messages(kind: &str) -> Vec<Value> {
+    let mut out: Vec<Value> = vec![];
+    for (_, text) in MESSAGES.lock().unwrap().iter().filter(|m| m.0 == kind) {
+        for (i, line) in text.lines().enumerate() {
+            if let Some((file, number)) = located(line).and_then(|l| l.0.rsplit_once(':')) {
+                out.push(json!({"file": file, "line": number.parse::<u32>().unwrap(), "message": located(line).unwrap().2}));
+            } else if i == 0 {
+                out.push(json!({"message": line}));
+            } else if let Some(last) = out.last_mut() {
+                let details = last["details"].as_str().map_or(String::new(), |d| format!("{d}\n"));
+                last["details"] = format!("{details}{line}").into();
+            }
+        }
+    }
+    out
 }
 
 /// Messages about a place in a file speak for themselves, others get `vcc: error:`.
 fn diagnostic(kind: &str, message: &str) -> String {
     let color = |k: &str| if k.eq_ignore_ascii_case("warning") { YELLOW } else { RED };
-    let located = |line: &str| {
-        let (place, kind, rest) = ["error", "Error", "warning"].iter().find_map(|k| line.split_once(&format!(": {k}: ")).map(|(a, b)| (a, *k, b)))?;
-        let number = place.rsplit_once(':')?.1;
-        number.parse::<u32>().ok()?;
-        Some(format!("{} {} {}", err(BOLD, &format!("{place}:")), err(color(kind), &format!("{kind}:")), err(BOLD, rest)))
-    };
     let mut lines = vec![];
     for (i, line) in message.lines().enumerate() {
         let caret = !line.trim().is_empty() && line.trim().starts_with('^') && line.trim().chars().all(|c| matches!(c, '^' | '~'));
         lines.push(match located(line) {
-            Some(l) => l,
+            Some((place, kind, rest)) => format!("{} {} {}", err(BOLD, &format!("{place}:")), err(color(kind), &format!("{kind}:")), err(BOLD, rest)),
             None if i == 0 => format!("{} {} {line}", err(BOLD, "vcc:"), err(color(kind), &format!("{kind}:"))),
             None if caret => err(color(kind), line),
             None => line.into(),
@@ -115,7 +157,7 @@ impl Progress {
     /// Show progress while `f` runs.
     pub fn during<T>(what: &str, total: usize, f: impl FnOnce(&Progress) -> T) -> T {
         let p = Progress { what: what.into(), total, start: Instant::now(), state: Default::default(), over: Condvar::new() };
-        if !*ERR || total == 0 {
+        if !*ERR || total == 0 || json_only() {
             return f(&p);
         }
         std::thread::scope(|s| {

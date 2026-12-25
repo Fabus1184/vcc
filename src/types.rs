@@ -207,14 +207,27 @@ impl Record {
         let body = self.body.borrow();
         let Some(l) = body.as_ref() else { return format!("{}: incomplete", self.name) };
         let mut s = format!("{}: {} bytes, align {}\n", self.name, l.size, l.align);
-        for f in &l.fields {
-            let decl = f.ty.decl(f.name.as_deref().unwrap_or(""));
-            s += &match f.bits {
-                Some((at, w)) => format!("  offset {}: {decl} : {w}, bits {at} to {} of the {}-byte unit there\n", f.off, at + w - 1, f.ty.size().unwrap_or(0)),
-                None => format!("  offset {}: {decl}\n", f.off),
+        l.describe(0, &mut s);
+        s
+    }
+}
+
+impl Layout {
+    /// Members of nameless structs and unions are used like the record's own, so they are listed like them.
+    fn describe(&self, base: u64, s: &mut String) {
+        for f in &self.fields {
+            if let (None, K::Rec(r)) = (&f.name, &*f.ty.k) {
+                if let Some(inner) = r.body.borrow().as_ref() {
+                    inner.describe(base + f.off, s);
+                    continue;
+                }
+            }
+            let (off, decl) = (base + f.off, f.ty.decl(f.name.as_deref().unwrap_or("")));
+            *s += &match f.bits {
+                Some((at, w)) => format!("  offset {off}: {decl} : {w}, bits {at} to {} of the {}-byte unit there\n", at + w - 1, f.ty.size().unwrap_or(0)),
+                None => format!("  offset {off}: {decl}\n"),
             };
         }
-        s
     }
 }
 

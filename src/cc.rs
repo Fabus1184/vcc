@@ -402,10 +402,17 @@ impl Parser {
                     return;
                 }
                 b.records.push(r.clone());
-                let fields: Vec<Ty> = r.body.borrow().as_ref().unwrap().fields.iter().map(|f| f.ty.clone()).collect();
-                fields.iter().for_each(|f| self.note(f));
+                self.note_members(r);
             }
             _ => {}
+        }
+    }
+    fn note_members(&mut self, r: &Record) {
+        for f in &r.body.borrow().as_ref().unwrap().fields {
+            match &*f.ty.k {
+                K::Rec(inner) if f.name.is_none() => self.note_members(inner),
+                _ => self.note(&f.ty),
+            }
         }
     }
 
@@ -1271,10 +1278,20 @@ impl Parser {
         }
         self.scalar(&c, at)?;
         let c = self.value(c);
+        // A branch that a constant rules out is never compiled.
+        let taken = match c.v {
+            Some(Val::I(i)) => Some(i != 0),
+            _ => None,
+        };
+        let (dead_a, dead_b) = ((taken == Some(false)) as u32, (taken == Some(true)) as u32);
+        self.unevaluated += dead_a;
         let a = if self.is(":") { c.clone() } else { self.expr()? };
         let a = self.value(a);
+        self.unevaluated -= dead_a;
         self.want(":")?;
+        self.unevaluated += dead_b;
         let b = self.ternary()?;
+        self.unevaluated -= dead_b;
         let b = self.value(b);
         let t = match (a.ty.pointee(), b.ty.pointee()) {
             _ if a.ty.is_arith() && b.ty.is_arith() => Self::arith(&a, &b),
@@ -1514,6 +1531,9 @@ impl Parser {
             }
             "+" | "-" | "~" | "!" => {
                 self.i += 1;
+                let start = self.i;
+                let literal = self.t.get(self.i).map_or(String::new(), |t| t.text.to_string());
+                let known = self.recording().map_or(0, |b| b.floats.len());
                 let e = self.cast()?;
                 let e = self.value(e);
                 if op == "!" {
@@ -1531,6 +1551,20 @@ impl Parser {
                 }
                 self.usable(&e.ty, at)?;
                 let t = Self::promote(&e);
+                // `-2.9` is one constant for the model, or it may forget the minus.
+                if let (true, Some(b)) = (op == "-" && !e.ty.is_int() && self.i == start + 1, self.recording()) {
+                    if let Some(k) = b.floats.iter().position(|f| f.0 == literal) {
+                        let (name, mut bytes) = b.floats[k].clone();
+                        *bytes.last_mut().unwrap() ^= 0x80;
+                        if b.floats.len() > known {
+                            b.floats.pop();
+                        }
+                        let name = format!("-{name}");
+                        if !b.floats.iter().any(|f| f.0 == name) {
+                            b.floats.push((name, bytes));
+                        }
+                    }
+                }
                 let v = match (op.as_str(), convert(e.v, &e.ty, &t)) {
                     ("-", Some(Val::I(i))) => Some(Val::I(wrap(i.wrapping_neg(), &t))),
                     ("-", Some(Val::F(f))) => Some(Val::F(-f)),

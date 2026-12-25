@@ -107,6 +107,20 @@ fn points_at_the_mistake() {
     }
 }
 
+/// What the model would otherwise work out itself, and sometimes get wrong.
+#[test]
+fn hands_out_facts() {
+    let d = dir("handed");
+    let source = "struct v { int type; union { long num; struct { char *a, *b; }; }; };\n\
+        double f(struct v *v) { return v->b ? -2.5 : 2.5 + -2.5; }\n";
+    std::fs::write(d.join("t.c"), source).unwrap();
+    let (ok, out, err) = run(&d, VCC, &["--prompts", "t.c"]);
+    assert!(ok, "{err}");
+    for want in ["offset 8: long num", "offset 16: char *b", ": -2.5  (double)", ": 2.5  (double)"] {
+        assert_eq!(out.matches(want).count(), 1, "{want}\n{out}");
+    }
+}
+
 /// Valid code that is easy to get wrong.
 #[test]
 fn accepts_good_c() {
@@ -126,6 +140,7 @@ fn accepts_good_c() {
         "enum { A, B } e = B; n = e == A ? A : (e, B); const char *c = __func__; c++;",
         "FILE *out = stderr; fprintf(out, \"%d\" \"\\n\", n); if (feof(stdin)) exit(EXIT_FAILURE); return (n);",
         "n = ({ int t = n; t * 2; }); struct { int a : 3; unsigned b : 2; } bf = { 1, 2 }; bf.a = bf.b;",
+        "long double wide(double); double z = n; n = sizeof z == 8 ? z != z : wide(z) != 0;",
         "struct s; struct s { char c; } inner = { 'c' }; n = inner.c; long long ll = 1ull << 40; n = ll >> 38;",
     ] {
         let (ok, _, err) = prompt(&d, body);

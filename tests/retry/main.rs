@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 struct Run {
+    stdout: String,
     ok: bool,
     stderr: String,
     /// Request bodies the model received.
@@ -59,7 +60,7 @@ fn vcc_on(source: &str, name: &str, args: &[&str], replies: &[&str]) -> Run {
         .env_remove("OPENROUTER_API_KEY")
         .output()
         .unwrap();
-    Run { ok: o.status.success(), stderr: String::from_utf8_lossy(&o.stderr).into_owned(), asked: asked.try_iter().collect(), dir }
+    Run { stdout: String::from_utf8_lossy(&o.stdout).into_owned(), ok: o.status.success(), stderr: String::from_utf8_lossy(&o.stderr).into_owned(), asked: asked.try_iter().collect(), dir }
 }
 
 fn returns(n: i32) -> String {
@@ -72,9 +73,20 @@ fn assembler_errors_go_back() {
     let r = vcc("asm", &[], &[".Lbody: frob %rax\n", &format!("```asm\n{}```", returns(0))]);
     assert!(r.ok, "{}", r.stderr);
     assert!(r.asked[1].contains("unknown instruction `frob'"));
-    let ledger = std::fs::read_to_string(r.dir.join("costs.jsonl")).unwrap();
-    assert_eq!(ledger.lines().count(), 2);
+    assert_eq!(r.asked.len(), 2);
     assert!(r.stderr.contains("for $0.50") && r.stderr.contains("2 model calls") && !r.stderr.contains('\x1b'), "{}", r.stderr);
+}
+
+#[test]
+fn reports_as_json() {
+    let r = vcc("json", &["--json", "-O2"], &[&returns(0)]);
+    assert!(r.ok && r.stderr.is_empty(), "{}", r.stderr);
+    for want in ["\"ok\": true", "\"cost\": 0.25", "\"name\": \"main\"", "\"prog\"", "\"optimisation\": \"-O2\""] {
+        assert!(r.stdout.contains(want), "{want} is not in {}", r.stdout);
+    }
+    assert!(r.asked[0].contains("Optimisation level: -O2"));
+    let r = vcc_on("int main(void) {\n return x; }", "json-error", &["--json"], &[]);
+    assert!(!r.ok && r.stderr.is_empty() && r.stdout.contains("\"line\": 2") && r.stdout.contains("\"file\": \"main.c\""), "{}", r.stdout);
 }
 
 #[test]

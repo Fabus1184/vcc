@@ -30,11 +30,7 @@ target/release/vcc tests/hello.c -o hello && ./hello
 
 ## How it works
 
-```mermaid
-flowchart LR
-    A[Preprocessor] --> B[Type checker] --> C[Language model] --> D[Assembler] --> E[Linker]
-    style C fill:#8250df,stroke:#8250df,color:#fff
-```
+<img src="docs/how.svg" alt="foo.c goes through the preprocessor, type checker, language model, assembler and linker to a.out. Assembler errors go back to the language model." width="880">
 
 vcc computes everything that has one right answer: types, layouts, constants, global data,
 stack slots, function entry and exit. The model gets one function at a time, as C plus those
@@ -72,7 +68,7 @@ The usual `-o -E -S -c -D -U -I -l`, plus:
 | `--cache` | reuse functions from earlier `--cache` builds |
 | `--prompts`, `--chat`, `-v` | show the questions, the whole conversation, the errors sent back |
 | `--model ID`, `--effort E` | another OpenRouter model, how hard it thinks |
-| `--costs` | total spent; `calc` costs about $0.003 per build |
+| `--json` | report on stdout as JSON: outputs, errors with file and line, cost per function |
 
 ## Limits
 
@@ -80,7 +76,7 @@ The usual `-o -E -S -c -D -U -I -l`, plus:
   variables, inline assembly or old-style function definitions
 - **Assembler:** integer and SSE2 instructions only
 - **Linker:** dynamic glibc executables only, no `.a` archives, no debug info
-- **Optimiser:** no
+- **Optimiser:** `-O2` and friends are passed on to the model, which does what it can
 
 ## Tests
 

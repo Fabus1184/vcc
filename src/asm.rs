@@ -109,6 +109,21 @@ pub struct Asm {
     line: usize,
 }
 
+fn base64(text: &[u8]) -> Option<Vec<u8>> {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let digits = text.trim_ascii_end().split(|&c| c == b'=').next()?;
+    let (mut out, mut bits, mut n) = (vec![], 0u32, 0);
+    for d in digits {
+        bits = bits << 6 | alphabet.iter().position(|a| a == d)? as u32;
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((bits >> n) as u8);
+        }
+    }
+    Some(out)
+}
+
 /// Remove comments and split into statements, respecting quotes.
 fn statements(text: &str) -> Vec<(usize, String)> {
     let b: Vec<char> = text.chars().collect();
@@ -780,6 +795,12 @@ impl Asm {
                     self.bytes(&b);
                 }
             }
+            ".base64" => {
+                for a in &args {
+                    let b = base64(&string_bytes(a)?).ok_or("bad base64")?;
+                    self.bytes(&b);
+                }
+            }
             ".byte" | ".word" | ".value" | ".short" | ".hword" | ".2byte" | ".long" | ".int" | ".4byte" | ".quad" | ".8byte" => {
                 let size = match name {
                     ".byte" => 1,
@@ -841,6 +862,26 @@ impl Asm {
         self.syms.get(name).is_none_or(|s| s.at.is_none() || matches!(s.bind, Some(Bind::Global | Bind::Weak)))
     }
 
+    /// `.set a, b` may come after uses of `a`, which then is another name for the place of `b`.
+    fn resolve_aliases(&mut self) {
+        for _ in 0..self.equates.len() {
+            let mut found = vec![];
+            for (name, e) in &self.equates {
+                let Expr { add: Some(to), sub: None, k, at: None } = e else { continue };
+                let unset = self.syms.get(name).is_none_or(|s| s.at.is_none());
+                if let (true, Some((sec, frag, off))) = (unset, self.syms.get(to).and_then(|s| s.at)) {
+                    found.push((name.clone(), (sec, frag, off.wrapping_add_signed(*k))));
+                }
+            }
+            if found.is_empty() {
+                return;
+            }
+            for (name, at) in found {
+                self.sym(&name).at = Some(at);
+            }
+        }
+    }
+
     /// Start offset of every fragment of every section, plus the total size at the end.
     fn layout(&self) -> Vec<Vec<u64>> {
         let sizes = |s: &Section| {
@@ -882,6 +923,7 @@ impl Asm {
                 self.allocate_common(&n);
             }
         }
+        self.resolve_aliases();
         // Branches start short and grow until every one of them reaches.
         let layout = loop {
             let layout = self.layout();

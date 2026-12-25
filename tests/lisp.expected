@@ -1,0 +1,29 @@
+10
+(a (b . c) 7)
+x
+<builtin>
+fact
+2432902008176640000
+map
+range
+(0 1 4 9 16 25 36 49 64 81 100 121)
+adder
+(101 102 103)
+(1 2 3)
+loop
+200010000
+filter
+primes
+(2 3 5 7 11 13 17 19 23 29 31 37 41 43 47 53 59)
+safe
+place
+(4 40)
+error: unbound undefined
+error: cannot call undefined
+()
+error: division by zero
+()
+error: cannot call this
+()
+error: missing )
+()

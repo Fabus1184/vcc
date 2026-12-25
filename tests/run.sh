@@ -29,7 +29,7 @@ fail=0
 for log in "$tmp"/*.log; do
     id=$(basename "$log" .log)
     if [ -e "$tmp/$id.ok" ]; then echo "ok   $id"; else echo "FAIL $id"; fail=1; fi
-    sed 's/^/       /; s/ · [^·]* spent so far//' "$log"
+    sed 's/^/       /' "$log"
 done
-../vcc --costs | tail -1
+cat "$tmp"/*.log | sed -n 's/.* \(for\|after .* and\) \$\([0-9.]*\).*/\2/p' | awk '{ s += $1 } END { printf "total $%.4f\n", s }'
 exit $fail

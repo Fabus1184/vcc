@@ -1,8 +1,7 @@
 //! The part where a compiler would be.
 use serde_json::{json, Value};
-use std::io::Write;
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, String>;
 
@@ -15,7 +14,7 @@ fn api() -> String {
     std::env::var("VCC_API").unwrap_or(API.into())
 }
 
-/// config.toml, costs.jsonl and cache/ live in the project directory.
+/// config.toml and cache/ live in the project directory.
 pub fn home() -> PathBuf {
     std::env::var_os("VCC_HOME").unwrap_or(env!("CARGO_MANIFEST_DIR").into()).into()
 }
@@ -39,6 +38,15 @@ pub struct Usage {
     pub cost: f64,
     pub seconds: f64,
 }
+impl Usage {
+    /// Add these numbers to a JSON object.
+    pub fn put(&self, object: &mut Value) {
+        object["calls"] = self.calls.into();
+        object["tokens_in"] = self.tokens_in.into();
+        object["tokens_out"] = self.tokens_out.into();
+        object["cost"] = self.cost.into();
+    }
+}
 impl std::ops::AddAssign for Usage {
     fn add_assign(&mut self, o: Usage) {
         self.calls += o.calls;
@@ -53,7 +61,6 @@ pub struct Chat {
     pub model: String,
     pub effort: String,
     pub key: String,
-    pub file: String,
     pub messages: Vec<Value>,
     /// The model's thinking, by the index of the message it led to.
     pub thoughts: Vec<(usize, String)>,
@@ -77,7 +84,7 @@ impl Chat {
         out
     }
 
-    /// One model call. Its cost is logged before anything else can go wrong.
+    /// One model call. Its cost counts even if the answer is useless.
     pub fn ask(&mut self) -> Res<String> {
         let body = json!({
             "model": self.model,
@@ -108,7 +115,6 @@ impl Chat {
         };
         if u.is_object() {
             self.usage += usage;
-            record(&self.file, &self.model, usage);
         }
         let error = if reply["error"].is_null() { &reply["choices"][0]["error"] } else { &reply["error"] };
         if !error.is_null() || !status.is_success() {
@@ -128,69 +134,4 @@ impl Chat {
         }
         Ok(content)
     }
-}
-
-fn ledger() -> PathBuf {
-    home().join("costs.jsonl")
-}
-
-/// Append one call to the ledger. A single write, so parallel compiles do not mix lines.
-fn record(file: &str, model: &str, u: Usage) {
-    let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let line = json!({"time": time, "file": file, "model": model, "calls": u.calls, "tokens_in": u.tokens_in,
-        "tokens_out": u.tokens_out, "cost": u.cost, "seconds": (u.seconds * 10.0).round() / 10.0});
-    let r = std::fs::OpenOptions::new().create(true).append(true).open(ledger()).and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()));
-    if let Err(e) = r {
-        crate::ui::warn(&format!("could not log the cost to {}: {e}", ledger().display()));
-    }
-}
-
-/// Every logged call: day, model, usage.
-fn entries() -> Vec<(String, String, Usage)> {
-    let text = std::fs::read_to_string(ledger()).unwrap_or_default();
-    let parse = |l: &str| {
-        let v: Value = serde_json::from_str(l).ok()?;
-        let n = |k: &str| v[k].as_u64().unwrap_or(0);
-        let u = Usage { calls: n("calls"), tokens_in: n("tokens_in"), tokens_out: n("tokens_out"), cost: v["cost"].as_f64()?, seconds: v["seconds"].as_f64().unwrap_or(0.0) };
-        Some((day(n("time")), v["model"].as_str()?.to_string(), u))
-    };
-    text.lines().filter_map(parse).collect()
-}
-
-/// UTC date of a Unix time.
-fn day(time: u64) -> String {
-    let z = (time / 86400) as i64 + 719468;
-    let era = z / 146097;
-    let doe = z % 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
-    format!("{}-{m:02}-{d:02}", yoe + era * 400 + (m <= 2) as i64)
-}
-
-pub fn total() -> Usage {
-    let mut t = Usage::default();
-    entries().into_iter().for_each(|e| t += e.2);
-    t
-}
-
-/// The table behind `vcc --costs`.
-pub fn overview() -> String {
-    use crate::ui::{out, BOLD, DIM};
-    let all = entries();
-    let row = |name: &str, calls: &str, tokens_in: &str, tokens_out: &str, cost: &str| format!("{name:<40} {calls:>6} {tokens_in:>11} {tokens_out:>11} {cost:>11}");
-    let usage = |name: &str, u: &Usage| row(name, &u.calls.to_string(), &u.tokens_in.to_string(), &u.tokens_out.to_string(), &format!("${:.5}", u.cost));
-    let mut lines = vec![];
-    for title in ["day", "model"] {
-        let mut groups: std::collections::BTreeMap<&str, Usage> = Default::default();
-        for (day, model, u) in &all {
-            *groups.entry(if title == "day" { day } else { model }).or_default() += *u;
-        }
-        lines.push(out(DIM, &row(title, "calls", "tokens in", "tokens out", "cost")));
-        lines.extend(groups.iter().map(|(k, u)| usage(k, u)));
-        lines.push(String::new());
-    }
-    lines.push(out(BOLD, &usage("total", &total())));
-    lines.join("\n") + "\n"
 }

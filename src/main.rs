@@ -13,6 +13,7 @@ mod types;
 mod ui;
 
 use job::Job;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -33,8 +34,9 @@ const HELP: &str = "usage: vcc [options] file...
   --chat        show the exact conversation with the model
   --model ID    OpenRouter model (or $VCC_MODEL)
   --effort E    how hard the model thinks: none, low (default), medium, high
-  --costs       show what all model calls so far have cost
-  -O*, -g, -W*, -std=* are accepted and ignored";
+  --json        report on stdout as JSON, for other tools
+  -O LEVEL      passed on to the model: -O0 (default), -O1, -O2, -O3, -Os, ...
+  -g, -W*, -std=* are accepted and ignored";
 
 /// Rounds of feedback from --test.
 const TEST_ROUNDS: u32 = 3;
@@ -50,15 +52,18 @@ struct Opts {
     libs: Vec<String>,
     verbose: bool,
     chat: bool,
+    json: bool,
     prompts: bool,
     cache: bool,
     test: Option<String>,
     model: String,
     effort: String,
+    /// The -O flag as given.
+    level: String,
 }
 
 fn parse_args() -> Res<Option<Opts>> {
-    let mut o = Opts { model: std::env::var("VCC_MODEL").unwrap_or(llm::MODEL.into()), effort: "low".into(), ..Default::default() };
+    let mut o = Opts { model: std::env::var("VCC_MODEL").unwrap_or(llm::MODEL.into()), effort: "low".into(), level: "-O0".into(), ..Default::default() };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = |joined: &str| if joined.is_empty() { args.next().ok_or(format!("{a} needs a value")) } else { Ok(joined.to_string()) };
@@ -67,10 +72,7 @@ fn parse_args() -> Res<Option<Opts>> {
                 println!("{HELP}");
                 return Ok(None);
             }
-            "--costs" => {
-                print!("{}", llm::overview());
-                return Ok(None);
-            }
+            "--json" => o.json = true,
             "-E" | "-S" | "-c" => o.stop = a.chars().nth(1),
             "-v" => o.verbose = true,
             "--chat" => o.chat = true,
@@ -89,7 +91,9 @@ fn parse_args() -> Res<Option<Opts>> {
             _ if a.starts_with("-U") => o.defs.push(format!("U{}", value(&a[2..])?)),
             _ if a.starts_with("-I") => o.dirs.push(value(&a[2..])?.into()),
             _ if a.starts_with("-l") => o.libs.push(value(&a[2..])?),
-            _ if a.starts_with("-O") || a.starts_with("-g") || a.starts_with("-W") || a.starts_with("-std=") => {}
+            "-O" => o.level = "-O1".into(),
+            "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz" | "-Og" | "-Ofast" => o.level = a,
+            _ if a.starts_with("-g") || a.starts_with("-W") || a.starts_with("-std=") => {}
             _ if a.starts_with('-') => return Err(format!("unknown option {a}")),
             _ => o.files.push(a),
         }
@@ -114,6 +118,9 @@ fn parse_args() -> Res<Option<Opts>> {
     }
     if o.stop.is_some() && o.test.is_some() {
         return Err("--test needs a finished program, so it does not go with -E, -S or -c".into());
+    }
+    if o.json && (o.stop == Some('E') || o.prompts) {
+        return Err("--json does not go with -E or --prompts".into());
     }
     Ok(Some(o))
 }
@@ -165,7 +172,8 @@ fn build(o: &Opts, units: &mut Vec<Unit>, jobs: &mut Vec<Job>) -> Res<()> {
         let module = cc::compile(pp.tokens)?;
         module.warnings.iter().for_each(|w| ui::warn(w));
         let first = jobs.len();
-        for task in module.funcs {
+        for mut task in module.funcs {
+            task.prompt += &format!("\nOptimisation level: {}\n", o.level);
             if o.prompts {
                 println!("{}\n", ui::headings(&format!("===== {f}: {} =====\n{}", task.name, task.prompt), ui::out));
                 continue;
@@ -174,7 +182,6 @@ fn build(o: &Opts, units: &mut Vec<Unit>, jobs: &mut Vec<Job>) -> Res<()> {
                 model: o.model.clone(),
                 effort: o.effort.clone(),
                 key: llm::api_key()?,
-                file: format!("{f}:{}", task.name),
                 messages: vec![],
                 thoughts: vec![],
                 usage: Default::default(),
@@ -249,11 +256,19 @@ fn link_and_test(o: &Opts, units: &[Unit], jobs: &mut [Job]) -> Res<Vec<u8>> {
 }
 
 fn main() -> ExitCode {
+    // Known early, so that wrong options are reported as JSON as well.
+    let json = std::env::args().any(|a| a == "--json");
+    if json {
+        ui::use_json();
+    }
     let o = match parse_args() {
         Ok(Some(o)) => o,
         Ok(None) => return ExitCode::SUCCESS,
         Err(e) => {
             ui::error(&e);
+            if json {
+                println!("{}", json!({"ok": false, "errors": ui::messages("error")}));
+            }
             return ExitCode::from(2);
         }
     };
@@ -268,6 +283,10 @@ fn main() -> ExitCode {
     }
     let mut sum = llm::Usage::default();
     jobs.iter().for_each(|j| sum += j.chat.usage);
+    if o.json {
+        println!("{:#}", report(&o, &units, &jobs, result.is_ok(), sum, start.elapsed().as_secs_f64()));
+        return if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
     let time = format!("{:.1}s", start.elapsed().as_secs_f64());
     let mut details = vec![];
     if result.is_err() {
@@ -288,10 +307,42 @@ fn main() -> ExitCode {
     if sum.calls > 0 {
         details.push(ui::count(sum.calls as usize, "model call"));
         details.push(format!("{} tokens in, {} out", ui::short(sum.tokens_in), ui::short(sum.tokens_out)));
-        details.push(format!("{} spent so far", ui::money(llm::total().cost)));
         ui::say(&ui::err(ui::DIM, &format!("   {}", details.join(" · "))));
     }
     if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// Everything about a build, for --json.
+fn report(o: &Opts, units: &[Unit], jobs: &[Job], ok: bool, sum: llm::Usage, seconds: f64) -> Value {
+    let outputs: Vec<String> = match (&o.output, o.stop) {
+        _ if !ok => vec![],
+        (Some(p), _) => vec![p.display().to_string()],
+        (None, None) => vec!["a.out".into()],
+        (None, Some('S')) => units.iter().map(|u| file_name(&u.file, "s").display().to_string()).collect(),
+        (None, Some(_)) => o.files.iter().filter(|f| !f.ends_with(".o")).map(|f| file_name(f, "o").display().to_string()).collect(),
+    };
+    let function = |j: &Job| {
+        let mut v = json!({"file": j.file, "name": j.task.name, "cached": j.cached});
+        j.chat.usage.put(&mut v);
+        if o.chat {
+            v["chat"] = j.chat.messages.clone().into();
+        }
+        v
+    };
+    let mut v = json!({
+        "ok": ok,
+        "outputs": outputs,
+        "errors": ui::messages("error"),
+        "warnings": ui::messages("warning"),
+        "model": o.model,
+        "effort": o.effort,
+        "optimisation": o.level,
+        "tested": ok && o.test.is_some(),
+        "seconds": (seconds * 10.0).round() / 10.0,
+        "functions": jobs.iter().map(function).collect::<Vec<_>>(),
+    });
+    sum.put(&mut v);
+    v
 }
 
 /// What was compiled into what, for the summary.

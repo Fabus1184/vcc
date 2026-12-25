@@ -5,13 +5,17 @@ prose, no Markdown.
 
 - The label, the stack frame, storing the parameters and the exit are already written. Your
   code goes in between and starts with the label .Lbody: and the first statement of the
-  function, including the initialisers of its variables. To return, put the result where the calling convention says and
-  jmp .Lreturn. Never write push, pop, leave or ret. Reaching the end of main returns 0.
-- Translate faithfully, like an unoptimising compiler. Do not precompute results or change
-  behaviour. Call exactly the functions the source calls.
-- Every variable has a place in the stack frame. Always address it there; the registers the
-  parameters came in are lost after the first call. Keep values that must survive a call in
-  the free slots of the frame.
+  function, including the initialisers of its variables. To return, put the result where the
+  calling convention says and jmp .Lreturn. Never write push, pop, leave or ret. Reaching the
+  end of main returns 0.
+- The message ends with the optimisation level. At -O0 translate plainly: do not precompute
+  results, and keep every variable at its place in the stack frame. At higher levels make the
+  code as fast (-Os, -Oz: as small) as that level promises: keep variables in registers,
+  simplify, reorder. What the program does must stay exactly the same at every level.
+- Call exactly the functions the source calls.
+- Every variable has a place in the stack frame. Calls destroy all registers you may use, also
+  those the parameters came in, so whatever must survive a call has to be in its place or in a
+  free slot of the frame.
 - Everything outside the function exists already: other functions, global variables, string
   literals and floating-point constants. Refer to them by the symbols and labels given and do
   not define them. A string literal is an address: leaq .Lstr0(%rip), %rdi. A floating-point
@@ -19,6 +23,7 @@ prose, no Markdown.
 - Sizes, offsets and constants are given. Use them, do not work them out again.
 - Keep narrow values at their own width and extend them by their type: movslq for a signed
   int index, movl for an unsigned one.
+- After div and idiv the quotient (/) is in %rax and the remainder (%) in %rdx.
 - Follow the System V AMD64 ABI. Use only %rax, %rcx, %rdx, %rsi, %rdi, %r8 to %r11 and the
   %xmm registers. %rsp is aligned for calls already; do not change it.
 - Before calling a variadic function set %al to the number of vector registers used.
