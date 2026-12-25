@@ -164,6 +164,26 @@ fn logs() {
     assert!(!run("vcc::job=debug").contains("answered") && run("a=b=c").contains("VCC_LOG=a=b=c"));
 }
 
+/// Accesses that do not fit the variables in the stack frame, and variables of its own.
+#[test]
+fn guards_the_frame() {
+    let source = "int get(int *); int main(void) { int a = 1, b = 2; char c[5]; long l = 3; float f = 1; get(&a); get(&b); get((int *)c); get((int *)&l); return f; }\n";
+    // a is at -4, b at -8, c at -13, l at -24, f at -28; free from -40.
+    let r = vcc_on(source, "frame", &["--prompts"], &[]);
+    for place in ["-4(%rbp): int a", "-8(%rbp): int b", "-13(%rbp): char c[5]", "-24(%rbp): long l", "-28(%rbp): float f", "-40(%rbp), -48"] {
+        assert!(r.stdout.contains(place), "{place}\n{}", r.stdout);
+    }
+    let code = |line: &str| format!("{line}\n{}", returns(0).replace(".Lbody: ", ""));
+    let good = ["movq %rax, -24(%rbp)", "movl $0, -20(%rbp)", "movb %al, -9(%rbp)", "movq -13(%rbp), %rax", "movaps %xmm0, -64(%rbp)", "cvtss2sd -28(%rbp), %xmm0", "movslq -4(%rbp), %rax", "movzbl -4(%rbp), %eax", "addl %eax, -8(%rbp)", "shll %cl, -4(%rbp)", "leaq -8(%rbp), %rdi", "movq %rax, -40(%rbp)", ".La: movl %eax, -4(%rbp)"];
+    let r = vcc_on(source, "frame-good", &["-c"], &[&code(&good.join("\n"))]);
+    assert!(r.ok && r.asked.len() == 1, "{}", r.stderr);
+    for bad in ["movq %rax, -8(%rbp)", "movq -4(%rbp), %rax", "movl %eax, -10(%rbp)", "movsd %xmm0, -28(%rbp)", "movq $0, -28(%rbp)", ".La: movq %rax, -32(%rbp)", "cmpq $0, -8(%rbp)", ".comm mine, 8"] {
+        let r = vcc_on(source, "frame-bad", &["-c"], &[&code(bad), &returns(0)]);
+        assert!(r.ok && r.asked.len() == 2, "{bad}: {}", r.stderr);
+        assert!(r.asked[1].contains(if bad.starts_with(".comm") { "must not define variables" } else { "this access is not within" }), "{bad}: {}", r.asked[1]);
+    }
+}
+
 /// A step of a pointer in memory must not look like a step of what it points to.
 #[test]
 fn steps_the_pointer() {

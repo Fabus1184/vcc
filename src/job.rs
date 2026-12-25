@@ -1,6 +1,6 @@
 //! One function on its way through the model: ask, check, retry, remember.
 use crate::asm;
-use crate::cc::Task;
+use crate::cc::{Region, Task};
 use crate::elf::{Place, WRITE};
 use crate::llm::{self, Chat};
 use crate::ui;
@@ -166,6 +166,9 @@ impl Job {
             if words.iter().any(|w| ["%rbx", "%ebx", "%bx", "%bl", "%r12", "%r13", "%r14", "%r15"].iter().any(|r| w.starts_with(r))) {
                 errors.push(format!("line {}: `{}': callee-saved registers are not saved here, use the stack frame", n + 1, code.trim()));
             }
+            if let Some(r) = trespass(code, &self.task.frame) {
+                errors.push(format!("line {}: `{}': this access is not within the {} bytes of {} at {}(%rbp)", n + 1, code.trim(), r.size, r.name, r.at));
+            }
         }
         if !text.trim_start().starts_with(".Lbody:") {
             errors.push("the code must start with the label .Lbody: followed by the first statement of the function".into());
@@ -179,6 +182,9 @@ impl Job {
             let known = self.task.symbols.contains(&s.name);
             if s.place == Place::Undef && !known && !HELPERS.contains(&s.name.as_str()) {
                 errors.push(format!("`{}' is not defined anywhere and the function does not use it", s.name));
+            }
+            if s.place == Place::Common {
+                errors.push(format!("`{}': the function must not define variables; use stack slots", s.name));
             }
             if s.place != Place::Undef && known && s.name != *name {
                 errors.push(format!("`{}' exists already, do not define it", s.name));
@@ -229,6 +235,60 @@ impl Job {
     pub fn forget(&self) {
         let _ = std::fs::remove_file(self.path());
     }
+}
+
+/// The variable that an instruction accesses only in part or beyond its end. Without a doubt
+/// only: reading too much from an array or struct can be meant that way.
+fn trespass<'a>(code: &str, frame: &'a [Region]) -> Option<&'a Region> {
+    let code = code.rsplit_once(": ").map_or(code, |c| c.1).trim();
+    let (op, rest) = code.split_once(char::is_whitespace)?;
+    let (mut operands, mut depth) = (vec![String::new()], 0);
+    for c in rest.chars().filter(|c| !c.is_whitespace()) {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if c == ',' && depth == 0 { operands.push(String::new()) } else { operands.last_mut().unwrap().push(c) }
+    }
+    let (i, at) = operands.iter().enumerate().find_map(|(i, o)| Some((i, o.strip_suffix("(%rbp)")?.parse::<i64>().ok()?)))?;
+    let size = width(op, &operands)?;
+    let reads = ["cmp", "test", "ucomi", "comi", "bt", "push", "div", "idiv", "call", "jmp"].iter().any(|r| op.starts_with(r)) || op.contains("mul") && operands.len() == 1;
+    let writes = i + 1 == operands.len() && !reads;
+    frame.iter().find(|r| at < r.at + r.size && at + size > r.at && (at < r.at || at + size > r.at + r.size) && (writes || r.scalar && at >= r.at))
+}
+
+/// How many bytes of memory an instruction accesses, if that is easy to say.
+fn width(op: &str, operands: &[String]) -> Option<i64> {
+    let suffix = |c: Option<char>| Some(match c? { 'b' => 1, 'w' => 2, 'l' => 4, 'q' => 8, _ => return None });
+    if op.starts_with("lea") || op.starts_with("rep") || op.starts_with("lock") {
+        return None;
+    }
+    if op.starts_with("set") {
+        return Some(1);
+    }
+    if op.starts_with("cvt") {
+        return match op {
+            "cvtss2sd" | "cvtsi2sdl" | "cvtsi2ssl" => Some(4),
+            "cvtsd2ss" | "cvtsi2sdq" | "cvtsi2ssq" => Some(8),
+            _ => None,
+        };
+    }
+    if op.starts_with("movz") || op.starts_with("movs") && !["movss", "movsd"].contains(&op) {
+        return suffix(op.chars().nth(4));
+    }
+    if operands.iter().any(|o| o.starts_with("%xmm")) {
+        return match op {
+            "movd" => Some(4),
+            "movq" => Some(8),
+            "movss" | "addss" | "subss" | "mulss" | "divss" | "ucomiss" | "comiss" | "sqrtss" => Some(4),
+            "movsd" | "addsd" | "subsd" | "mulsd" | "divsd" | "ucomisd" | "comisd" | "sqrtsd" => Some(8),
+            _ => None,
+        };
+    }
+    // The count of a shift says nothing.
+    let register = operands.iter().rev().find_map(|o| asm::register(o.strip_prefix('%')?)).filter(|_| operands.last().is_some_and(|o| o.starts_with('%')) || op.starts_with("mov"));
+    register.and_then(|r| if let asm::Class::Gp(n) = r.class { Some(n as i64) } else { None }).or(suffix(op.chars().last()))
 }
 
 /// Forgetting the first label is by far the most common mistake, and has a single right answer.

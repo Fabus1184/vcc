@@ -5,7 +5,8 @@ prose, no Markdown.
 
 - Low-level C has only numbers and addresses. Every pointer counts in bytes, and what has to be
   multiplied is multiplied already: *(int *)(p + 8/*next*/) is the 4 bytes at address p + 8; the
-  comment only tells the name of the struct member. An array (char v[24]) stands for its address.
+  comment only tells the name of the struct member. Only *( ) loads: p + 0/*next*/ by itself is
+  just the address p. An array (char v[24]) stands for its address.
   Conversions are written as casts.
 - Where a struct is passed or returned by value, registers and stack places stand in the C, and
   the comment names the struct: f({%rdi = *(long *)p}/*struct s*/, 5) passes the 8 bytes at p in

@@ -34,6 +34,17 @@ pub struct Task {
     pub constants: String,
     /// Symbols from outside the function that it may use.
     pub symbols: BTreeSet<String>,
+    pub frame: Vec<Region>,
+}
+
+/// Where a variable is in the stack frame.
+pub struct Region {
+    /// From %rbp.
+    pub at: i64,
+    pub size: i64,
+    pub name: String,
+    /// One number or address, not an array or struct.
+    pub scalar: bool,
 }
 
 
@@ -2856,14 +2867,16 @@ impl Parser {
     }
 
     /// Give everything local a place, so the model does no arithmetic on it.
-    fn frame(&self, f: &Func, b: &Body, arrivals: &[Arrival]) -> (Vec<String>, String, String) {
+    fn frame(&self, f: &Func, b: &Body, arrivals: &[Arrival]) -> (Vec<String>, Vec<Region>, String, String) {
         let (mut lines, mut used) = (vec![], 0u64);
+        let mut regions = vec![];
         let (mut stores, mut leave) = (String::new(), String::new());
         let mut slot = |what: String, var: Option<(&str, &Ty)>, size: u64, align: u64| -> i64 {
             used = (used + size).next_multiple_of(align);
             let base = used;
             lines.push(format!("  -{base}(%rbp): {what}\n"));
             if let Some((name, t)) = var {
+                regions.push(Region { at: -(base as i64), size: size as i64, name: name.into(), scalar: low::scalar(t).is_some() });
                 lines.extend(places(&b.text, name, t, |o| format!("{}(%rbp)", o as i64 - base as i64)));
             }
             -(base as i64)
@@ -2916,7 +2929,7 @@ impl Parser {
         }
         params.extend(lines);
         let enter = format!("    pushq %rbp\n    movq %rsp, %rbp\n    subq ${total}, %rsp\n{stores}");
-        (params, enter, format!("{leave}    leave\n    ret\n"))
+        (params, regions, enter, format!("{leave}    leave\n    ret\n"))
     }
 
     /// Everything in one file that gcc takes, with the global data as assembly.
@@ -2985,7 +2998,7 @@ impl Parser {
         let (c, chains) = low::chains(&b.text);
         let mut p = format!("Function `{name}'\n\n{} {{\n{}}}\n", low::signature(&f.sig, &name, true), c);
         let (text, arrivals) = convention(&f.sig, false);
-        let (frame, enter, leave) = self.frame(&f.sig, b, &arrivals);
+        let (frame, regions, enter, leave) = self.frame(&f.sig, b, &arrivals);
         let mut section = |title: &str, lines: Vec<String>| {
             if !lines.is_empty() {
                 p += &format!("\n{title}\n{}", lines.concat());
@@ -3042,7 +3055,7 @@ impl Parser {
         if !constants.is_empty() {
             constants = format!("    .section .rodata\n{constants}");
         }
-        Task { name, global: !g.is_static, prompt: p, lines: c.lines().count() + 2, enter, leave, constants, symbols }
+        Task { name, global: !g.is_static, prompt: p, lines: c.lines().count() + 2, enter, leave, constants, symbols, frame: regions }
     }
 }
 
