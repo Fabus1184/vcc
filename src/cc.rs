@@ -94,6 +94,8 @@ struct Body {
     enums: BTreeMap<String, i64>,
     globals: BTreeMap<String, usize>,
     sizes: Vec<(String, u64)>,
+    /// Constant expressions: first token, end, value.
+    folded: Vec<(usize, usize, String)>,
     /// How far pointer arithmetic moves, by type.
     steps: BTreeMap<String, u64>,
     labels: HashSet<Rc<str>>,
@@ -1104,9 +1106,9 @@ impl Parser {
                     return self.err_at(at, format!("`{word}' outside of a switch"));
                 }
                 if word == "case" {
-                    self.constant()?;
+                    self.case_label()?;
                     if self.eat("...") {
-                        self.constant()?;
+                        self.case_label()?;
                     }
                 }
                 self.want(":")?;
@@ -1154,10 +1156,16 @@ impl Parser {
     // ----- expressions
 
     fn constant(&mut self) -> Res<i64> {
-        let at = self.i;
         self.unevaluated += 1;
-        let e = self.ternary()?;
+        let v = self.case_label()?;
         self.unevaluated -= 1;
+        Ok(v)
+    }
+
+    /// A constant that the model has to know as well.
+    fn case_label(&mut self) -> Res<i64> {
+        let at = self.i;
+        let e = self.ternary()?;
         match e.v {
             Some(Val::I(v)) if e.ty.is_int() => Ok(v),
             _ => self.err_at(at, "expected an integer constant"),
@@ -1279,8 +1287,29 @@ impl Parser {
         Ok(())
     }
 
+    /// Remember the value of a constant expression, instead of those of its parts.
+    fn fold(&mut self, start: usize, e: &Ex) {
+        let (Some(Val::I(v)), true) = (&e.v, e.ty.is_int()) else { return };
+        let end = self.i;
+        // `5`, `-1` and `(N)` need no explanation.
+        if self.t[start..end].iter().filter(|t| !matches!(&*t.text, "(" | ")")).count() < 3 {
+            return;
+        }
+        let value = if e.ty.is_signed() { v.to_string() } else { (*v as u64).to_string() };
+        if let Some(b) = self.recording() {
+            b.folded.retain(|f| f.0 < start || f.1 > end);
+            b.folded.push((start, end, value));
+        }
+    }
+
     fn ternary(&mut self) -> Res<Ex> {
         let at = self.i;
+        let e = self.ternary_parts(at)?;
+        self.fold(at, &e);
+        Ok(e)
+    }
+
+    fn ternary_parts(&mut self, at: usize) -> Res<Ex> {
         let c = self.binary(0)?;
         if !self.eat("?") {
             return Ok(c);
@@ -1328,8 +1357,10 @@ impl Parser {
     fn binary(&mut self, min: usize) -> Res<Ex> {
         const LEVELS: [&[&str]; 10] =
             [&["||"], &["&&"], &["|"], &["^"], &["&"], &["==", "!="], &["<", ">", "<=", ">="], &["<<", ">>"], &["+", "-"], &["*", "/", "%"]];
+        let start = self.i;
         let mut l = self.cast()?;
         loop {
+            self.fold(start, &l);
             let at = self.i;
             let op = self.text(0).to_string();
             let Some(prec) = LEVELS.iter().position(|o| o.contains(&op.as_str())).filter(|&p| p >= min) else { return Ok(l) };
@@ -2370,6 +2401,14 @@ impl Parser {
         section("Types:", b.typedefs.values().map(|t| format!("  typedef {t};\n")).collect());
         section("Layouts:", b.records.iter().map(|r| r.describe()).collect());
         section("Enum constants:", b.enums.iter().map(|(n, v)| format!("  {n} = {v}\n")).collect());
+        let mut folded = vec![];
+        for (from, to, value) in &b.folded {
+            let line = format!("  {} = {value}\n", one_line(&self.t[*from..*to]));
+            if !folded.contains(&line) {
+                folded.push(line);
+            }
+        }
+        section("Constant expressions:", folded);
         section("Pointer arithmetic, bytes per step:", b.steps.iter().map(|(n, v)| format!("  {n} + 1: {v}\n")).collect());
         section("Sizes in bytes:", b.sizes.iter().map(|(n, v)| format!("  {n}: {v}\n")).collect());
         if !constants.is_empty() {

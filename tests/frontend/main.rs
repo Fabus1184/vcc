@@ -113,11 +113,14 @@ fn hands_out_facts() {
     let d = dir("handed");
     let source = "struct v { int type; union { long num; struct { char *a, *b; }; }; };\n\
         double f(struct v *v) { return v->b ? -2.5 : 2.5 + -2.5; }\n\
-        struct v *g(struct v *v) { return v + 1; }\n";
+        struct v *g(struct v *v) { return v + 1; }\n\
+        enum { RED = 7, BLUE };\n\
+        int h(int x) { switch (x) { case RED: return -(1)-1; case BLUE + 1: return x + (1 << 4) * 2; } return 0; }\n";
     std::fs::write(d.join("t.c"), source).unwrap();
     let (ok, out, err) = run(&d, VCC, &["--prompts", "t.c"]);
     assert!(ok, "{err}");
-    for want in ["offset 8: long num", "offset 16: char *b", ": -2.5  (double)", ": 2.5  (double)", "struct v * + 1: 24\n"] {
+    for want in ["offset 8: long num", "offset 16: char *b", ": -2.5  (double)", ": 2.5  (double)", "struct v * + 1: 24\n",
+        "  RED = 7\n", "  BLUE + 1 = 9\n", "  -(1)-1 = -2\n", "  (1 << 4) * 2 = 32\n"] {
         let times = if want.starts_with("offset") { 2 } else { 1 };
         assert_eq!(out.matches(want).count(), times, "{want}\n{out}");
     }

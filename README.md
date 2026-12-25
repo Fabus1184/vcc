@@ -27,12 +27,11 @@
 ## Try it
 
 ```sh
-cargo build --release
 echo 'openrouter_api_key = "sk-or-..."' > config.toml
-target/release/vcc tests/hello.c -o hello && ./hello
+vcc tests/hello.c -o hello && ./hello
 ```
 
-x86-64 Linux, stable Rust, an [OpenRouter](https://openrouter.ai) key. Your code goes to OpenRouter and the model's provider.
+Needs x86-64 Linux and an [OpenRouter](https://openrouter.ai) key. [Build it](CONTRIBUTING.md) first. Your code goes to OpenRouter and the model's provider.
 
 ## How it works
 
@@ -90,15 +89,5 @@ usage: vcc [options] file...
 - **C:** no variable-length arrays, `long double`, `_Atomic`, `_Complex`, thread-local variables, inline assembly or old-style function definitions
 - **Assembler:** integer and SSE2 instructions only
 - **Linker:** dynamic glibc executables only, no `.a` archives, no debug info
-
-</details>
-
-<details>
-<summary><b>Tests</b></summary>
-
-```sh
-cargo test        # offline and free; needs gcc, binutils and bwrap
-tests/run.sh      # through the model, for a few cents
-```
 
 </details>
