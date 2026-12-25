@@ -21,6 +21,7 @@
 - 🧠 **Understands your variable names.** gcc could never.
 - 🎨 **Artisanal binaries.** No two builds are quite the same.
 - 🐛 **Makes development more interesting.** Now the compiler can introduce bugs too.
+- 🧐 **Proofreads its own machine code.** `--yolo` if you'd rather not know.
 - 🩹 **Self-healing.** Assembler errors and failed `--test` runs go back to the model.
 - 📈 **Gets better without updates.** Just pass a smarter `--model`.
 - 🚀 **Supports `-O3`.** By asking nicely.
@@ -84,6 +85,7 @@ usage: vcc [options] file...
   -v            show the errors that are sent back to the model
   --prompts     show what the model would be asked, without asking it
   --low         show the low-level C it gets to read
+  --yolo        no proofreading: cheaper, faster, wronger
   --cache       reuse functions accepted in earlier --cache builds, and keep new ones
   --chat        show the exact conversation with the model
   --model ID    OpenRouter model (or $VCC_MODEL)

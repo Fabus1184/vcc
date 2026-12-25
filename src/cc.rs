@@ -2985,7 +2985,8 @@ impl Parser {
     fn task(&self, f: &Func2) -> Task {
         let (g, b) = (&self.globals[f.global], &f.body);
         let name = g.sym.clone();
-        let mut p = format!("Function `{name}'\n\n{} {{\n{}}}\n", low::signature(&f.sig, &name, true), b.text);
+        let (c, chains) = low::chains(&b.text);
+        let mut p = format!("Function `{name}'\n\n{} {{\n{}}}\n", low::signature(&f.sig, &name, true), c);
         let (text, arrivals) = convention(&f.sig, false);
         let (frame, enter, leave) = self.frame(&f.sig, b, &arrivals);
         let mut section = |title: &str, lines: Vec<String>| {
@@ -3003,7 +3004,9 @@ impl Parser {
             match u.ty.func() {
                 Some(sig) => {
                     fns.push(format!("  {};\n", low::signature(sig, &u.sym, false)));
-                    if i != f.global && (sig.ret.record().is_some() || sig.params.iter().any(|p| p.1.record().is_some())) {
+                    let floats = sig.params.iter().filter(|p| p.1.is_float()).count();
+                    let mixed = floats > 0 && floats < sig.params.len();
+                    if i != f.global && (mixed || sig.ret.record().is_some() || sig.params.iter().any(|p| p.1.record().is_some())) {
                         fns.push(convention(sig, true).0.lines().map(|l| format!("    {l}\n")).collect());
                     }
                 }
@@ -3032,6 +3035,7 @@ impl Parser {
         }
         section("Floating-point constants, already in memory at these labels:", lines);
         section("Structs passed by value:", b.records.iter().filter(|t| low::mentions(&low::uncommented(&b.text), &low::passed(t))).map(|t| format!("  {}: {} bytes\n", low::passed(t), t.size().unwrap_or(0))).collect());
+        section("Loads through loaded pointers. In the C they have names; do these steps where the name stands, each time:", chains);
         if b.text.contains(" % ") || b.text.contains(" %= ") {
             section("Mind the remainder:", vec!["  a % b is in %edx (%rdx) after the division; %eax (%rax) holds a / b\n".into()]);
         }

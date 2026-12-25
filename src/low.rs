@@ -277,3 +277,198 @@ pub fn uncommented(s: &str) -> String {
     let first = parts.next().unwrap_or("").to_string();
     first + &parts.map(|p| p.split_once("*/").map_or(p, |p| p.1)).collect::<String>()
 }
+
+/// Give loads through loaded pointers names, and list their instructions: the model miscounts them.
+pub fn chains(s: &str) -> (String, Vec<String>) {
+    // The program's own names come first.
+    if ["load", "place"].iter().any(|w| s.split(|c: char| !c.is_alphanumeric() && c != '_').any(|x| x.strip_prefix(w).is_some_and(|n| n.parse::<u32>().is_ok()))) {
+        return (s.into(), vec![]);
+    }
+    let c: Vec<char> = s.chars().collect();
+    let (mut out, mut lines) = (String::new(), vec![]);
+    let mut known: Vec<(String, bool)> = vec![];
+    let mut i = 0;
+    while i < c.len() {
+        if let Some(end) = skip(&c, i) {
+            out.extend(&c[i..end]);
+            i = end;
+            continue;
+        }
+        let mut steps = vec![];
+        let found = load(&c, i).and_then(|(op, start, end)| Some((walk(&c[start..end], op, &mut steps)?, end)));
+        let Some((from, end)) = found.filter(|_| steps.len() > 1 && c.get(i.wrapping_sub(1)) != Some(&'&')) else {
+            out.push(c[i]);
+            i += 1;
+            continue;
+        };
+        let after: String = c[end..].iter().take(5).collect();
+        let place = after.starts_with("++") || after.starts_with("--") || after.trim_start().split(' ').next().is_some_and(|w| w.ends_with('=') && !["==", "!=", "<=", ">="].contains(&w));
+        let text: String = c[i..end].iter().collect();
+        let n = known.iter().position(|k| *k == (text.clone(), place)).unwrap_or_else(|| {
+            known.push((text.clone(), place));
+            let last = steps.last().unwrap();
+            let (operand, register) = last[last.find(' ').unwrap() + 1..].rsplit_once(", ").unwrap();
+            let (operand, register) = (operand.to_string(), register.to_string());
+            let end = if place { format!("place{} is {operand}, {}", known.len(), &last[..last.find(' ').unwrap()]) } else { format!("load{} is {register}", known.len()) };
+            if place {
+                steps.pop();
+            }
+            lines.push(format!("  {}{}: {from} in %rax; {}; {end}\n    in C: {text}\n", if place { "place" } else { "load" }, known.len(), steps.join("; ")));
+            known.len() - 1
+        });
+        out += &format!("{}{}", if place { "place" } else { "load" }, n + 1);
+        i = end;
+    }
+    (out, lines)
+}
+
+/// The steps to load from an address, and the variable they start from.
+fn walk(address: &[char], op: &str, steps: &mut Vec<String>) -> Option<String> {
+    let whole = address[0] == '(' && matching(address, 0) == address.len();
+    let inner: String = if whole { &address[1..address.len() - 1] } else { address }.iter().collect();
+    let (base, off) = split(&inner);
+    let b: Vec<char> = base.chars().collect();
+    let from = match load(&b, 0) {
+        Some((op, start, end)) if end == b.len() => walk(&b[start..end], op, steps)?,
+        _ if b.iter().all(|c| c.is_alphanumeric() || *c == '_') => base,
+        _ => return None,
+    };
+    let number = uncommented(&off);
+    if number.trim_start_matches('-').chars().all(|c| c.is_ascii_digit()) {
+        steps.push(op.replace("()", &format!("{}(%rax)", if number == "0" { "" } else { &number })));
+    } else {
+        steps.push(format!("add {off}"));
+        steps.push(op.replace("()", "(%rax)"));
+    }
+    Some(from)
+}
+
+/// `*(type *)operand` at `i`: the name of the type, and where the operand is.
+fn load(c: &[char], i: usize) -> Option<(&'static str, usize, usize)> {
+    if c[i] != '*' || c.get(i + 1) != Some(&'(') || i > 0 && c[i - 1] == '*' {
+        return None;
+    }
+    let start = matching(c, i + 1);
+    let name = access(&c[i + 2..start - 1].iter().collect::<String>())?;
+    let mut end = match c.get(start)? {
+        '(' => matching(c, start),
+        '*' => return load(&c[start..], 0).map(|l| (name, start, start + l.2)),
+        _ => start,
+    };
+    // A name, call, index or further access.
+    loop {
+        match c.get(end) {
+            Some(x) if x.is_alphanumeric() || "_.$".contains(*x) => end += 1,
+            Some('(' | '[') if end > start => end = matching(c, end),
+            _ => break,
+        }
+    }
+    (end > start).then_some((name, start, end))
+}
+
+/// An address as what it starts from and what is added.
+fn split(address: &str) -> (String, String) {
+    let c: Vec<char> = address.chars().collect();
+    let (mut i, mut first, mut other) = (0, None, false);
+    while i < c.len() {
+        if let Some(end) = skip(&c, i) {
+            i = end;
+        } else if "([".contains(c[i]) {
+            i = matching(&c, i);
+        } else {
+            if c[i] == ' ' {
+                // Operators have a space on both sides.
+                match (c.get(i + 1), c.get(i + 2)) {
+                    (Some('+' | '-'), Some(' ')) => first = first.or(Some(i)),
+                    (Some('*'), Some(' ')) => {}
+                    _ => other = true,
+                }
+                i += 2;
+            }
+            i += 1;
+        }
+    }
+    let (base, off) = match first {
+        Some(p) if !other => {
+            let rest: String = c[p + 3..].iter().collect();
+            (c[..p].iter().collect(), if c[p + 1] == '-' { format!("-{rest}") } else { rest })
+        }
+        _ => (address.to_string(), "0".to_string()),
+    };
+    (base, off)
+}
+
+/// The end of the string, character constant or comment at `i`.
+fn skip(c: &[char], i: usize) -> Option<usize> {
+    let n = c.len();
+    match c[i] {
+        '/' if c.get(i + 1) == Some(&'*') => Some((i + 2..n).find(|&k| c[k] == '*' && c.get(k + 1) == Some(&'/')).map_or(n, |k| k + 2)),
+        q @ ('"' | '\'') => {
+            let mut k = i + 1;
+            while k < n && c[k] != q {
+                k += if c[k] == '\\' { 2 } else { 1 };
+            }
+            Some((k + 1).min(n))
+        }
+        _ => None,
+    }
+}
+
+/// Behind the bracket that closes the one at `i`.
+fn matching(c: &[char], i: usize) -> usize {
+    let (mut depth, mut k) = (0, i);
+    while k < c.len() {
+        if let Some(end) = skip(c, k) {
+            k = end;
+            continue;
+        }
+        match c[k] {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        k += 1;
+        if depth == 0 {
+            break;
+        }
+    }
+    k
+}
+
+/// The load through a pointer of this type.
+fn access(pointer: &str) -> Option<&'static str> {
+    let t = pointer.trim().strip_suffix('*')?.trim();
+    Some(match t.strip_prefix("volatile ").unwrap_or(t) {
+        t if t.ends_with('*') => "movq (), %rax",
+        "char" | "signed char" => "movsbl (), %eax",
+        "_Bool" | "unsigned char" => "movzbl (), %eax",
+        "short" => "movswl (), %eax",
+        "unsigned short" => "movzwl (), %eax",
+        "int" | "unsigned int" => "movl (), %eax",
+        "long" | "long long" | "unsigned long" | "unsigned long long" => "movq (), %rax",
+        "float" => "movss (), %xmm0",
+        "double" => "movsd (), %xmm0",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chains;
+
+    #[test]
+    fn names_the_chains() {
+        for (c, text, steps) in [
+            ("up = *(void **)(*(void **)fs + 80/*x*/);", "up = load1;", "load1: fs in %rax; movq (%rax), %rax; movq 80(%rax), %rax; load1 is %rax"),
+            ("*(int *)(*(void **)p + 4) = 1", "place1 = 1", "place1: p in %rax; movq (%rax), %rax; place1 is 4(%rax), movl"),
+            ("*(int *)(*(void **)(p - 8) + (long)i * 16 + 4) == 1", "load1 == 1", "load1: p in %rax; movq -8(%rax), %rax; add (long)i * 16 + 4; movl (%rax), %eax; load1 is %eax"),
+            ("load1 = *(int *)*(void **)p", "load1 = *(int *)*(void **)p", ""),
+            ("*(int *)(p + 4) + a * (*(int *)b)", "*(int *)(p + 4) + a * (*(int *)b)", ""),
+            ("*(int *)(*(void **)f(x) + 4)", "*(int *)(*(void **)f(x) + 4)", ""),
+        ] {
+            let (out, lines) = chains(c);
+            assert_eq!(out, text);
+            assert_eq!(lines.first().map_or("", |l| l.lines().next().unwrap().trim()), steps, "{c}");
+        }
+    }
+}
