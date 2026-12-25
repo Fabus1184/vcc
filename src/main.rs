@@ -17,6 +17,7 @@ use job::Job;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use tracing::{debug, info, info_span, trace, warn};
 
 type Res<T> = Result<T, String>;
 
@@ -39,6 +40,7 @@ const HELP: &str = "usage: vcc [options] file...
   --effort E    how hard the model thinks: none, low (default), medium, high
   --json        report on stdout as JSON, for other tools
   -O LEVEL      passed on to the model: -O0 (default), -O1, -O2, -O3, -Os, ...
+  $VCC_LOG      write a log to stderr: info, debug, trace, or filters
   -g, -W*, -std=* are accepted and ignored";
 
 /// Rounds of feedback from --test.
@@ -176,7 +178,9 @@ fn build(o: &Opts, units: &mut Vec<Unit>, jobs: &mut Vec<Job>) -> Res<()> {
             }
             continue;
         }
+        let tokens = pp.tokens.len();
         let module = cc::compile(pp.tokens)?;
+        debug!(file = f, tokens, functions = module.funcs.len(), "type-checked");
         if o.low {
             print!("{}", module.low);
             continue;
@@ -249,6 +253,7 @@ fn link_and_test(o: &Opts, units: &[Unit], jobs: &mut [Job]) -> Res<Vec<u8>> {
     loop {
         let objs = objects(o, units, jobs)?;
         let exe = link::link(&objs, &libs).map_err(|e| e.message(&objs))?;
+        debug!(objects = objs.len(), libraries = libs.len(), bytes = exe.len(), "linked");
         let Some(report) = o.test.as_ref().map(|t| ui::Progress::during("testing", 1, |_| sandbox::test(t, &exe))).transpose()?.flatten() else { return Ok(exe) };
         // Whatever is cached for these functions is under suspicion now.
         if o.cache {
@@ -259,6 +264,8 @@ fn link_and_test(o: &Opts, units: &[Unit], jobs: &mut [Job]) -> Res<Vec<u8>> {
             return Err(format!("the test still fails after {round} rounds of corrections:\n{report}"));
         }
         round += 1;
+        warn!(round, "the test failed");
+        trace!("{report}");
         job::each("fixing", jobs, |j| j.reconsider(&report))?;
         if jobs.iter().zip(&before).all(|(j, b)| j.asm == *b) {
             let blame: String = jobs.iter().filter_map(|j| Some(format!("\nfunction `{}': the model blames the C source: {}", j.task.name, j.blames_source.as_ref()?))).collect();
@@ -267,8 +274,22 @@ fn link_and_test(o: &Opts, units: &[Unit], jobs: &mut [Job]) -> Res<Vec<u8>> {
     }
 }
 
+/// $VCC_LOG switches the log on: a level, or filters like vcc::llm=trace,vcc=info.
+fn start_log() {
+    let Some(filter) = std::env::var("VCC_LOG").ok().filter(|f| !f.is_empty()) else { return };
+    match tracing_subscriber::EnvFilter::try_new(&filter) {
+        Ok(f) => {
+            let format = tracing_subscriber::fmt().with_env_filter(f).with_writer(std::io::stderr).with_ansi(ui::colored());
+            format.with_timer(tracing_subscriber::fmt::time::uptime()).init();
+            ui::use_log();
+        }
+        Err(e) => ui::warn(&format!("VCC_LOG={filter}: {e}")),
+    }
+}
+
 fn main() -> ExitCode {
     llm::load_dotenv();
+    start_log();
     // Known early, so that wrong options are reported as JSON as well.
     let json = std::env::args().any(|a| a == "--json");
     if json {
@@ -287,6 +308,8 @@ fn main() -> ExitCode {
     };
     let start = std::time::Instant::now();
     let (mut units, mut jobs) = (vec![], vec![]);
+    let _build = info_span!("build").entered();
+    info!(files = o.files.len(), model = o.model, effort = o.effort, level = o.level, proofread = !o.yolo, cache = o.cache, "started");
     let result = build(&o, &mut units, &mut jobs);
     if o.chat {
         jobs.iter().for_each(|j| ui::say(&ui::headings(&format!("===== {}: {} =====\n{}", j.file, j.task.name, j.chat.transcript()), ui::err)));
@@ -296,6 +319,13 @@ fn main() -> ExitCode {
     }
     let mut sum = llm::Usage::default();
     jobs.iter().for_each(|j| sum += j.chat.usage);
+    info!(ok = result.is_ok(), calls = sum.calls, tokens_in = sum.tokens_in, tokens_out = sum.tokens_out, cost = sum.cost, seconds = llm::tenths(start.elapsed()), "finished");
+    let mut slowest: Vec<&Job> = jobs.iter().filter(|j| j.chat.usage.calls > 0).collect();
+    slowest.sort_by(|a, b| b.chat.usage.seconds.total_cmp(&a.chat.usage.seconds));
+    for j in slowest.iter().take(5) {
+        let u = j.chat.usage;
+        debug!(name = j.task.name, seconds = u.seconds.round(), calls = u.calls, tokens_out = u.tokens_out, cost = u.cost, "among the slowest functions");
+    }
     if o.json {
         println!("{:#}", report(&o, &units, &jobs, result.is_ok(), sum, start.elapsed().as_secs_f64()));
         return if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };

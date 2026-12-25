@@ -92,6 +92,7 @@ usage: vcc [options] file...
   --effort E    how hard the model thinks: none, low (default), medium, high
   --json        report on stdout as JSON, for other tools
   -O LEVEL      passed on to the model: -O0 (default), -O1, -O2, -O3, -Os, ...
+  $VCC_LOG      write a log to stderr: info, debug, trace, or filters
   -g, -W*, -std=* are accepted and ignored
 ```
 

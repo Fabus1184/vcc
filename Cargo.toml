@@ -7,6 +7,9 @@ description = "The vibe C compiler: a real toolchain with an LLM where the code 
 
 [dependencies]
 serde_json = "1"
+tracing = "0.1"
+# Without its bridge to the log crate: what the HTTP client logs could contain the key.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt", "std"] }
 ureq = { version = "3", features = ["json"] }
 
 [profile.dev]

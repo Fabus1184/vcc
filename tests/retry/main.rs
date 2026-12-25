@@ -19,6 +19,10 @@ fn vcc(name: &str, args: &[&str], replies: &[&str]) -> Run {
 }
 
 fn vcc_on(source: &str, name: &str, args: &[&str], replies: &[&str]) -> Run {
+    vcc_with(source, name, args, replies, &[])
+}
+
+fn vcc_with(source: &str, name: &str, args: &[&str], replies: &[&str], env: &[(&str, &str)]) -> Run {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("retry").join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -69,6 +73,8 @@ fn vcc_on(source: &str, name: &str, args: &[&str], replies: &[&str]) -> Run {
         .env("VCC_HOME", &dir)
         .env("VCC_PATIENCE", "1")
         .env("SECRET", "hunter2")
+        .env_remove("VCC_LOG")
+        .envs(env.iter().copied())
         .env_remove("OPENROUTER_API_KEY")
         .env_remove("ANTHROPIC_API_KEY")
         .output()
@@ -136,6 +142,24 @@ fn asks_again_when_cut_off() {
 fn waits_when_the_api_is_busy() {
     let r = vcc("busy", &[], &[BUSY, &returns(0)]);
     assert!(r.ok && r.asked.len() == 2 && r.stderr.contains("1 model call "), "{}", r.stderr);
+}
+
+#[test]
+fn logs() {
+    let run = |filter: &str| {
+        let r = vcc_with("int main(void) { return 0; }\n", "proofread-log", &["--json"], &["frob", &returns(1), "wrong", &returns(0), "correct"], &[("VCC_LOG", filter)]);
+        assert!(r.ok && serde_json::from_str::<serde_json::Value>(&r.stdout).is_ok(), "{}", r.stderr);
+        r.stderr
+    };
+    assert_eq!(run(""), "");
+    let info = run("info");
+    for want in ["build:function{name=\"main\"}:write{attempt=1}: ", "the assembler objects", "the proofreader objects", ":proofread: ", "answered", "tokens_out=5", "done calls=5 cost=1.25", "finished ok=true"] {
+        assert!(info.contains(want), "missing {want}\n{info}");
+    }
+    assert!(!info.contains("asking waited"));
+    let all = run("trace");
+    assert!(all.contains("asking waited") && all.contains("question:\n") && all.contains("answer:\n") && !all.contains("fake-key"), "{all}");
+    assert!(!run("vcc::job=debug").contains("answered") && run("a=b=c").contains("VCC_LOG=a=b=c"));
 }
 
 /// Answers in pieces, from both kinds of API; broken and silent ones are asked for again.

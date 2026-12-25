@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::io::{BufRead, BufReader};
 use std::sync::{mpsc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
+use tracing::{debug, info, trace, warn};
 
 type Res<T> = Result<T, String>;
 
@@ -72,6 +73,7 @@ impl Gate {
         if turned_away {
             g.limit = g.limit.min(g.running).max(1);
             g.since = 0;
+            debug!(limit = g.limit, "turned away, fewer calls at the same time");
         } else {
             g.answers += 1;
             g.since += 1;
@@ -105,7 +107,7 @@ pub fn load_dotenv() {
         let Some((name, value)) = l.strip_prefix("export ").unwrap_or(l).split_once('=') else { continue };
         let (name, value) = (name.trim(), value.trim());
         let bare = ['"', '\''].iter().find_map(|&q| value.strip_prefix(q)?.strip_suffix(q)).unwrap_or(value);
-        if ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "VCC_MODEL"].contains(&name) && std::env::var_os(name).is_none() {
+        if ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "VCC_MODEL", "VCC_LOG"].contains(&name) && std::env::var_os(name).is_none() {
             std::env::set_var(name, bare);
         }
     }
@@ -119,6 +121,14 @@ pub fn api_key(model: &str) -> Res<String> {
     let name = if is_claude(model) { "ANTHROPIC_API_KEY" } else { "OPENROUTER_API_KEY" };
     std::env::var(name).ok().filter(|k| !k.is_empty()).ok_or(format!("{name} is not set"))
 }
+
+/// Seconds with one digit, for the log.
+pub fn tenths(d: Duration) -> f64 {
+    (d.as_secs_f64() * 10.0).round() / 10.0
+}
+
+/// How often the log says how far a long answer is.
+const NEWS: Duration = Duration::from_secs(10);
 
 /// Longest silence in seconds. While a model thinks, its provider sends signs of life.
 const SILENCE: u64 = 120;
@@ -143,11 +153,20 @@ fn stream(url: String, headers: Vec<(&'static str, String)>, body: Value) -> Res
         }
     });
     let (mut status, mut plain, mut pieces) = (0, String::new(), Pieces::default());
+    let start = Instant::now();
+    let mut told = start;
     loop {
         match lines.recv_timeout(silence) {
             Ok(line) => {
                 let (code, l) = line?;
+                if status == 0 {
+                    debug!(status = code, after = tenths(start.elapsed()), "the answer begins");
+                }
                 status = code;
+                if told.elapsed() >= NEWS {
+                    told = Instant::now();
+                    debug!(thinking = pieces.thinking.len(), written = pieces.text.len(), after = tenths(start.elapsed()), "still answering");
+                }
                 match l.strip_prefix("data:") {
                     Some(data) => pieces.add(data.trim()),
                     // Comments and names of events, or an answer in one piece.
@@ -323,10 +342,13 @@ impl Chat {
             });
             (vec![("Authorization", format!("Bearer {}", self.key))], body)
         };
+        trace!("question:\n{}", self.messages.last().and_then(|m| m["content"].as_str()).unwrap_or(""));
         let start = Instant::now();
         let (mut wait, mut seen) = (1, 0);
         let (status, reply) = loop {
+            let queued = Instant::now();
             Gate::enter();
+            debug!(waited = tenths(queued.elapsed()), "asking");
             let answer = stream(url.clone(), headers.clone(), body.clone());
             // Too many requests, too much credit set aside for running ones, an overloaded
             // provider or network: come back later.
@@ -341,6 +363,11 @@ impl Chat {
                 (wait, seen) = (1, answers);
             }
             if busy && wait <= patience() {
+                let why = match &answer {
+                    Ok((status, _)) => format!("HTTP {status}"),
+                    Err(e) => e.clone(),
+                };
+                if turned_away { debug!(wait, why, "asking again") } else { warn!(wait, why, "asking again") }
                 std::thread::sleep(Duration::from_secs(wait));
                 wait *= 2;
                 continue;
@@ -356,6 +383,7 @@ impl Chat {
         if u.is_object() {
             self.usage += Usage { calls: 1, tokens_in, tokens_out, cost, seconds: start.elapsed().as_secs_f64() };
         }
+        info!(status, tokens_in, tokens_out, cost, seconds = tenths(start.elapsed()), "answered");
         let error = if reply["error"].is_null() { &reply["choices"][0]["error"] } else { &reply["error"] };
         if !error.is_null() || status != 200 {
             return Err(format!("{provider} (HTTP {status}): {}", error["message"].as_str().unwrap_or("unknown error")));
@@ -379,6 +407,10 @@ impl Chat {
         if content.trim().is_empty() {
             return Err(NOTHING.into());
         }
+        if let Some(t) = &thoughts {
+            trace!("thoughts:\n{t}");
+        }
+        trace!("answer:\n{content}");
         self.say("assistant", &content);
         if let Some(t) = thoughts {
             self.thoughts.push((self.messages.len() - 1, t));

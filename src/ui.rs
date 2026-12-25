@@ -39,6 +39,16 @@ static MESSAGES: Mutex<Vec<(&str, String)>> = Mutex::new(vec![]);
 pub fn use_json() {
     JSON.store(true, Relaxed);
 }
+static LOG: AtomicBool = AtomicBool::new(false);
+
+/// Log lines take the place of the progress line.
+pub fn use_log() {
+    LOG.store(true, Relaxed);
+}
+/// Whether stderr takes colours.
+pub fn colored() -> bool {
+    *ERR
+}
 fn json_only() -> bool {
     JSON.load(Relaxed)
 }
@@ -157,7 +167,7 @@ impl Progress {
     /// Show progress while `f` runs.
     pub fn during<T>(what: &str, total: usize, f: impl FnOnce(&Progress) -> T) -> T {
         let p = Progress { what: what.into(), total, start: Instant::now(), state: Default::default(), over: Condvar::new() };
-        if !*ERR || total == 0 || json_only() {
+        if !*ERR || total == 0 || json_only() || LOG.load(Relaxed) {
             return f(&p);
         }
         std::thread::scope(|s| {

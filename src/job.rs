@@ -6,6 +6,7 @@ use crate::llm::{self, Chat};
 use crate::ui;
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use tracing::{debug, error, info, info_span, warn};
 
 type Res<T> = Result<T, String>;
 
@@ -51,6 +52,7 @@ impl Job {
             if let Some((reply, asm)) = self.recall().and_then(|r| self.check(&r).ok().map(|a| (r, a))) {
                 self.chat.say("assistant", &reply);
                 (self.reply, self.asm, self.cached) = (reply, asm, true);
+                debug!("from the cache");
                 return Ok(());
             }
         }
@@ -61,16 +63,21 @@ impl Job {
     fn converse(&mut self, may_keep: bool) -> Res<()> {
         let mut tries = 0;
         loop {
-            let reply = match self.chat.ask() {
+            let call = info_span!("write", attempt = tries + 1);
+            let reply = match call.in_scope(|| self.chat.ask()) {
                 Ok(r) => r,
                 Err(e) if tries < RETRIES && [llm::OUT_OF_TOKENS, llm::NOTHING].contains(&e.as_str()) => {
                     if self.verbose {
                         ui::say(&format!("{} {}: asking again about `{}': {e}", ui::err(ui::YELLOW, "↻"), self.file, self.task.name));
                     }
+                    warn!(why = e, "asking again");
                     tries += 1;
                     continue;
                 }
-                Err(_) if !self.asm.is_empty() && !may_keep => return Ok(()),
+                Err(e) if !self.asm.is_empty() && !may_keep => {
+                    warn!(why = e, "keeping the code before the correction");
+                    return Ok(());
+                }
                 Err(e) => return self.fail(&e),
             };
             let text = reply.trim();
@@ -92,12 +99,19 @@ impl Job {
                     // After --test the test decides.
                     let mistakes = if self.proofread && !may_keep && tries < RETRIES { self.mistakes() } else { None };
                     let Some(m) = mistakes else { return Ok(()) };
+                    info!(remarks = m.lines().count(), "the proofreader objects");
                     self.complain(&format!("A proofreader compared your code with the C and says:\n{m}\n\nAnswer with your complete corrected code, or with your code as it was where the proofreader is wrong."));
                 }
                 // Better the code that was only suspected.
-                Err(_) if tries == RETRIES && !self.asm.is_empty() && !may_keep => return Ok(()),
+                Err(e) if tries == RETRIES && !self.asm.is_empty() && !may_keep => {
+                    warn!(why = e, "keeping the code before the correction");
+                    return Ok(());
+                }
                 Err(e) if tries == RETRIES => return self.fail(&format!("still broken after {} attempts:\n{e}", tries + 1)),
-                Err(e) => self.complain(&format!("The assembler rejected this:\n{e}\n\nAnswer with your complete corrected code.")),
+                Err(e) => {
+                    info!(errors = e.lines().count(), first = e.lines().next(), "the assembler objects");
+                    self.complain(&format!("The assembler rejected this:\n{e}\n\nAnswer with your complete corrected code."))
+                }
             }
             tries += 1;
         }
@@ -109,9 +123,9 @@ impl Job {
         chat.say("system", llm::SYSTEM);
         chat.say("user", &format!("{}\n\nProofread this translation of the function above:\n\n{}\n{PROOFREAD}", self.task.prompt, with_label(strip_fence(&self.reply))));
         // Without an answer the code counts as good: the assembler took it.
-        let answer = chat.ask();
+        let answer = info_span!("proofread").in_scope(|| chat.ask());
         self.chat.usage += chat.usage;
-        let answer = answer.ok()?;
+        let answer = answer.inspect_err(|e| warn!(why = e, "not proofread")).ok()?;
         let last = answer.trim().lines().last().unwrap_or("").trim_matches(|c: char| !c.is_alphabetic()).to_lowercase();
         (last != "correct").then(|| answer.trim().to_string())
     }
@@ -237,13 +251,25 @@ pub fn each(what: &str, jobs: &mut [Job], f: impl Fn(&mut Job) -> Res<()> + Sync
     let queue = std::sync::Mutex::new(jobs.iter_mut());
     let errors = std::sync::Mutex::new(vec![]);
     let total = queue.lock().unwrap().len();
+    let parent = tracing::Span::current();
+    info!(functions = total, "{what}");
     ui::Progress::during(what, total, |progress| std::thread::scope(|s| {
         for _ in 0..total.min(PARALLEL) {
             s.spawn(|| loop {
                 let Some(job) = queue.lock().unwrap().next() else { return };
                 let name = job.task.name.clone();
                 progress.begin(&name);
-                let result = f(job);
+                let result = info_span!(parent: &parent, "function", name).in_scope(|| {
+                    let (before, start) = (job.chat.usage, std::time::Instant::now());
+                    debug!(file = job.file, prompt = job.task.prompt.len(), "started");
+                    let result = f(job);
+                    let u = job.chat.usage;
+                    match &result {
+                        Ok(()) => info!(calls = u.calls - before.calls, cost = u.cost - before.cost, seconds = llm::tenths(start.elapsed()), "done"),
+                        Err(e) => error!("{e}"),
+                    }
+                    result
+                });
                 progress.end(&name);
                 if let Err(e) = result {
                     errors.lock().unwrap().push(e);
