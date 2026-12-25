@@ -138,6 +138,59 @@ fn waits_when_the_api_is_busy() {
     assert!(r.ok && r.asked.len() == 2 && r.stderr.contains("1 model call "), "{}", r.stderr);
 }
 
+/// A provider that takes two calls at once, and a program with many functions.
+#[test]
+fn finds_the_providers_limit() {
+    use std::sync::{atomic::{AtomicUsize, Ordering::SeqCst}, Arc};
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("retry").join("limit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let many: String = (0..40).map(|i| format!("int f{i}(void) {{ return 0; }}\n")).collect();
+    std::fs::write(dir.join("main.c"), many + "int main(void) { return 0; }\n").unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", server.local_addr().unwrap());
+    let (running, refused) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let count = refused.clone();
+    std::thread::spawn(move || {
+        for c in server.incoming() {
+            let (running, refused) = (running.clone(), count.clone());
+            std::thread::spawn(move || {
+                let mut c = BufReader::new(c.unwrap());
+                let mut len = 0;
+                loop {
+                    let mut l = String::new();
+                    if c.read_line(&mut l).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if let Some(n) = l.to_lowercase().strip_prefix("content-length:") {
+                        len = n.trim().parse().unwrap();
+                    }
+                    if l.trim().is_empty() {
+                        break;
+                    }
+                }
+                c.read_exact(&mut vec![0; len]).unwrap();
+                let ok = running.fetch_add(1, SeqCst) < 2;
+                if ok {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                } else {
+                    refused.fetch_add(1, SeqCst);
+                }
+                running.fetch_sub(1, SeqCst);
+                let (status, json) = if ok {
+                    ("200 OK", r#"{"choices":[{"message":{"content":"xorl %eax, %eax\n jmp .Lreturn"},"finish_reason":"stop"}],"usage":{}}"#)
+                } else {
+                    ("429 Too Many Requests", r#"{"error":{"message":"too many"}}"#)
+                };
+                write!(c.get_mut(), "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}", json.len()).unwrap();
+            });
+        }
+    });
+    // Waiting once is allowed, and all of it takes longer than that.
+    let o = Command::new(env!("CARGO_BIN_EXE_vcc")).args(["main.c", "-o", "prog", "--yolo"]).current_dir(&dir).env("VCC_API", url).env("VCC_PATIENCE", "1").env("OPENROUTER_API_KEY", "fake").output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(refused.load(SeqCst) < 200, "{refused:?}");
+}
+
 #[test]
 fn reports_as_json() {
     let r = vcc("json", &["--json", "-O2"], &[&returns(0)]);

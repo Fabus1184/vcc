@@ -1,7 +1,7 @@
 //! The part where a compiler would be.
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, String>;
@@ -45,6 +45,43 @@ fn claude_cost(model: &str, tokens_in: u64, tokens_out: u64) -> f64 {
     let Some((name, i, o)) = CLAUDE.into_iter().find(|c| c.0 == model) else { return 0.0 };
     let long = if name.contains("haiku") && tokens_in > HAIKU_LONG { 5.0 } else { 1.0 };
     (tokens_in as f64 * i + tokens_out as f64 * o) * long / 1e6
+}
+
+/// How many calls the provider takes at once. Nobody says so beforehand, so start without a
+/// limit, go down to what still ran when a call was turned away, and feel the way up again.
+struct Gate {
+    running: usize,
+    limit: usize,
+    /// Answers since the limit last changed, and in all.
+    since: usize,
+    answers: u64,
+}
+static GATE: Mutex<Gate> = Mutex::new(Gate { running: 0, limit: usize::MAX, since: 0, answers: 0 });
+static ROOM: Condvar = Condvar::new();
+
+impl Gate {
+    fn enter() {
+        let mut g = ROOM.wait_while(GATE.lock().unwrap(), |g| g.running >= g.limit).unwrap();
+        g.running += 1;
+    }
+    /// Returns the number of answers so far.
+    fn leave(turned_away: bool) -> u64 {
+        let mut g = GATE.lock().unwrap();
+        g.running -= 1;
+        if turned_away {
+            g.limit = g.limit.min(g.running).max(1);
+            g.since = 0;
+        } else {
+            g.answers += 1;
+            g.since += 1;
+            if g.since >= g.limit {
+                g.limit += 1;
+                g.since = 0;
+            }
+        }
+        ROOM.notify_all();
+        g.answers
+    }
 }
 
 /// Shared, so that connections are reused.
@@ -181,8 +218,9 @@ impl Chat {
             (vec![("Authorization", format!("Bearer {}", self.key))], body)
         };
         let start = Instant::now();
-        let mut wait = 1;
+        let (mut wait, mut seen) = (1, 0);
         let (status, reply) = loop {
+            Gate::enter();
             let sent = headers.iter().fold(AGENT.post(&url), |post, (name, value)| post.header(*name, value)).send_json(&body);
             let answer = sent.map_err(|e| format!("could not reach the compiler: {e}")).and_then(|mut r| {
                 let text = r.body_mut().read_to_string().map_err(|e| format!("could not read the reply: {e}"))?;
@@ -194,6 +232,12 @@ impl Chat {
                 Ok((status, text)) => [429, 502, 503, 529].contains(&status.as_u16()) || status.as_u16() == 402 && text.contains("in-flight"),
                 Err(_) => true,
             };
+            let turned_away = busy && answer.is_ok();
+            let answers = Gate::leave(turned_away);
+            // As long as others get answers, this one's turn will come.
+            if turned_away && answers != seen {
+                (wait, seen) = (1, answers);
+            }
             if busy && wait <= patience() {
                 std::thread::sleep(Duration::from_secs(wait));
                 wait *= 2;
