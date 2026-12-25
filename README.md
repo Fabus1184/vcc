@@ -62,6 +62,10 @@ Surprisingly often. Correct builds out of 10, with DeepSeek V4.1 Flash:
 | [`chess`](tests/chess.c): move generator | 13 | 6 | 9 |
 | [`lisp`](tests/lisp.c): interpreter with closures | 31 | 7 | 8 |
 
+**It also compiled Lua 5.4.** All of it: 1,055 functions, for about $0.28. Closures, coroutines and
+the garbage collector work. The fine print: some files needed several tries, the good ones were
+picked by comparing with gcc, and it prints `-0.0` as `0.0`.
+
 The prompt was improved on these programs, so your own code may do worse. Do not ship this.
 
 ## Usage
