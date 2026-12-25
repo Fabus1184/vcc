@@ -1,14 +1,24 @@
 //! The part where a compiler would be.
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, String>;
 
 pub const MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
 pub const SYSTEM: &str = include_str!("prompt.txt");
-/// Thinking included. Nearly every provider allows this much, and unused tokens cost nothing.
-const MAX_TOKENS: u32 = 128_000;
+/// Output tokens, thinking included. OpenRouter sets credit aside for all of them while a
+/// call runs, so the large budget is only for answers that did not fit into the small one.
+const BUDGET: u32 = 32_000;
+const LARGE_BUDGET: u32 = 128_000;
+/// Longest pause in seconds before trying to reach the API again; the first is 1, then they double.
+const PATIENCE: u64 = 32;
+
+/// $VCC_PATIENCE is for the tests.
+fn patience() -> u64 {
+    std::env::var("VCC_PATIENCE").ok().and_then(|p| p.parse().ok()).unwrap_or(PATIENCE)
+}
 /// Errors after which the same question may well be answered.
 pub const OUT_OF_TOKENS: &str = "the model ran out of output tokens";
 pub const NOTHING: &str = "the model returned nothing";
@@ -18,6 +28,12 @@ const API: &str = "https://openrouter.ai/api/v1/chat/completions";
 fn api() -> String {
     std::env::var("VCC_API").unwrap_or(API.into())
 }
+
+/// Shared, so that connections are reused.
+static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    let config = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(1800))).http_status_as_error(false);
+    config.max_idle_connections(256).max_idle_connections_per_host(256).build().into()
+});
 
 /// config.toml and cache/ live in the project directory.
 pub fn home() -> PathBuf {
@@ -70,6 +86,8 @@ pub struct Chat {
     /// The model's thinking, by the index of the message it led to.
     pub thoughts: Vec<(usize, String)>,
     pub usage: Usage,
+    /// Whether an answer was longer than the usual budget.
+    pub cut_off: bool,
 }
 
 impl Chat {
@@ -94,29 +112,30 @@ impl Chat {
         let body = json!({
             "model": self.model,
             "messages": self.messages,
-            "max_tokens": MAX_TOKENS,
+            "max_tokens": if self.cut_off { LARGE_BUDGET } else { BUDGET },
             "reasoning": {"effort": self.effort},
             "usage": {"include": true},
         });
         let start = Instant::now();
         let mut wait = 1;
         let (status, reply) = loop {
-            let mut response = ureq::post(api())
-                .config()
-                .timeout_global(Some(Duration::from_secs(1800)))
-                .http_status_as_error(false)
-                .build()
-                .header("Authorization", &format!("Bearer {}", self.key))
-                .send_json(&body)
-                .map_err(|e| format!("could not reach the compiler: {e}"))?;
-            let status = response.status();
-            // Too many requests, or a provider that is overloaded: come back later.
-            if [429, 502, 503].contains(&status.as_u16()) && wait <= 16 {
+            let sent = AGENT.post(api()).header("Authorization", &format!("Bearer {}", self.key)).send_json(&body);
+            let answer = sent.map_err(|e| format!("could not reach the compiler: {e}")).and_then(|mut r| {
+                let text = r.body_mut().read_to_string().map_err(|e| format!("could not read the reply: {e}"))?;
+                Ok((r.status(), text))
+            });
+            // Too many requests, too much credit set aside for running ones, an overloaded
+            // provider or network: come back later.
+            let busy = match &answer {
+                Ok((status, text)) => [429, 502, 503].contains(&status.as_u16()) || status.as_u16() == 402 && text.contains("in-flight"),
+                Err(_) => true,
+            };
+            if busy && wait <= patience() {
                 std::thread::sleep(Duration::from_secs(wait));
                 wait *= 2;
                 continue;
             }
-            let text = response.body_mut().read_to_string().map_err(|e| format!("could not read the reply: {e}"))?;
+            let (status, text) = answer?;
             let reply: Value = serde_json::from_str(&text).map_err(|_| format!("OpenRouter sent something that is not JSON (HTTP {status})"))?;
             break (status, reply);
         };
@@ -139,6 +158,7 @@ impl Chat {
         let content = choice["message"]["content"].as_str().unwrap_or("").to_string();
         // Half an answer is no use, also not as part of the conversation.
         if choice["finish_reason"] == "length" {
+            self.cut_off = true;
             return Err(OUT_OF_TOKENS.into());
         }
         if content.trim().is_empty() {

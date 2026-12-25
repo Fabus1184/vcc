@@ -58,6 +58,7 @@ fn vcc_on(source: &str, name: &str, args: &[&str], replies: &[&str]) -> Run {
         .current_dir(&dir)
         .env("VCC_API", url)
         .env("VCC_HOME", &dir)
+        .env("VCC_PATIENCE", "1")
         .env("SECRET", "hunter2")
         .env_remove("OPENROUTER_API_KEY")
         .output()
@@ -86,7 +87,8 @@ fn assembler_errors_go_back() {
 #[test]
 fn asks_again_when_cut_off() {
     let r = vcc("cutoff", &[], &[CUT_OFF, "", &returns(0)]);
-    assert!(r.ok && r.asked.len() == 3 && r.asked[0] == r.asked[2], "{}", r.stderr);
+    assert!(r.ok && r.asked.len() == 3, "{}", r.stderr);
+    assert!(r.asked[0].contains("32000") && r.asked[1].contains("128000"));
     let r = vcc("cutoff-giveup", &[], &[CUT_OFF; 4]);
     assert!(!r.ok && r.stderr.contains("ran out of output tokens"), "{}", r.stderr);
 }
@@ -200,7 +202,7 @@ fn remembers_functions() {
     let r = vcc("cache", &["--cache"], &[&returns(3)]);
     assert!(r.ok, "{}", r.stderr);
     let again = |args: &[&str]| {
-        let o = Command::new(env!("CARGO_BIN_EXE_vcc")).args(["main.c", "-o", "prog2"]).args(args).current_dir(&r.dir).env("VCC_API", "http://127.0.0.1:1/").env("VCC_HOME", &r.dir).env_remove("OPENROUTER_API_KEY").output().unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_vcc")).args(["main.c", "-o", "prog2"]).args(args).current_dir(&r.dir).env("VCC_API", "http://127.0.0.1:1/").env("VCC_PATIENCE", "0").env("VCC_HOME", &r.dir).env_remove("OPENROUTER_API_KEY").output().unwrap();
         (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
     };
     let (ok, err) = again(&["--cache"]);

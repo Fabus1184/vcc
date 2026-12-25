@@ -185,6 +185,7 @@ fn build(o: &Opts, units: &mut Vec<Unit>, jobs: &mut Vec<Job>) -> Res<()> {
                 messages: vec![],
                 thoughts: vec![],
                 usage: Default::default(),
+                cut_off: false,
             };
             jobs.push(Job::new(f, task, chat, o.verbose));
         }
