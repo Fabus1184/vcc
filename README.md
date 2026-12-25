@@ -61,20 +61,28 @@ Surprisingly often. Correct builds out of 10, with DeepSeek V4.1 Flash:
 
 The prompt was improved on these programs, so your own code may do worse. Do not ship this.
 
-<details>
-<summary><b>Options</b></summary>
+## Usage
 
-The usual `-o -E -S -c -D -U -I -l -O`, plus:
-
-| | |
-|---|---|
-| `--test '[ "$($PROG 2 3)" = 5 ]'` | test the program in a sandbox (needs `bwrap`), send failures back |
-| `--json` | report on stdout as JSON |
-| `--cache` | reuse functions from earlier `--cache` builds |
-| `--prompts`, `--chat`, `-v` | show the questions, the whole conversation, the errors sent back |
-| `--model ID`, `--effort E` | another OpenRouter model, how hard it thinks |
-
-</details>
+```
+usage: vcc [options] file...
+  files: .c is vibed, .s is assembled, .o is linked
+  -o FILE       output file
+  -E            preprocess only
+  -S            stop after vibing, write assembly
+  -c            stop after assembling, write objects
+  -D N[=V] -U N -I DIR -l LIB
+  --test CMD    run a shell command on the finished program ($PROG), sandboxed;
+                if it fails, its output goes back to the model
+  -v            show the errors that are sent back to the model
+  --prompts     show what the model would be asked, without asking it
+  --cache       reuse functions accepted in earlier --cache builds, and keep new ones
+  --chat        show the exact conversation with the model
+  --model ID    OpenRouter model (or $VCC_MODEL)
+  --effort E    how hard the model thinks: none, low (default), medium, high
+  --json        report on stdout as JSON, for other tools
+  -O LEVEL      passed on to the model: -O0 (default), -O1, -O2, -O3, -Os, ...
+  -g, -W*, -std=* are accepted and ignored
+```
 
 <details>
 <summary><b>Limits</b></summary>
