@@ -24,7 +24,7 @@
 - 🩹 **Self-healing.** Assembler errors and failed `--test` runs go back to the model.
 - 📈 **Gets better without updates.** Just pass a smarter `--model`.
 - 🚀 **Supports `-O3`.** By asking nicely.
-- 💸 **Transparent pricing.** `hello.c` compiles for $0.00004.
+- 💸 **Transparent pricing.** `hello.c` compiles for $0.00005.
 - 📦 **No gcc, no LLVM, no binutils.** Own preprocessor, type checker, assembler and linker.
 - 🤖 **`--json`** for your other robots.
 - 🦀 **Written in Rust.**
