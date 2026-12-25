@@ -225,6 +225,7 @@ impl Layout {
             let (off, decl) = (base + f.off, f.ty.decl(f.name.as_deref().unwrap_or("")));
             *s += &match f.bits {
                 Some((at, w)) => format!("  offset {off}: {decl} : {w}, bits {at} to {} of the {}-byte unit there\n", at + w - 1, f.ty.size().unwrap_or(0)),
+                None if matches!(*f.ty.k, K::Array(..)) => format!("  offset {off}: {decl}  (an array: its value is its address, leaq)\n"),
                 None => format!("  offset {off}: {decl}\n"),
             };
         }

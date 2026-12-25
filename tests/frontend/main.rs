@@ -111,7 +111,7 @@ fn points_at_the_mistake() {
 #[test]
 fn hands_out_facts() {
     let d = dir("handed");
-    let source = "struct v { int type; union { long num; struct { char *a, *b; }; }; };\n\
+    let source = "struct v { int type; union { long num; struct { char *a, *b; }; char c[9]; }; };\n\
         double f(struct v *v) { return v->b ? -2.5 : 2.5 + -2.5; }\n\
         struct v *g(struct v *v) { return v + 1; }\n\
         enum { RED = 7, BLUE };\n\
@@ -119,7 +119,7 @@ fn hands_out_facts() {
     std::fs::write(d.join("t.c"), source).unwrap();
     let (ok, out, err) = run(&d, VCC, &["--prompts", "t.c"]);
     assert!(ok, "{err}");
-    for want in ["offset 8: long num", "offset 16: char *b", ": -2.5  (double)", ": 2.5  (double)", "struct v * + 1: 24\n",
+    for want in ["offset 8: long num", "offset 16: char *b", "offset 8: char c[9]  (an array", ": -2.5  (double)", ": 2.5  (double)", "struct v * + 1: 24\n",
         "  RED = 7\n", "case 9:", "return -2;", "return x- -2 + 32 + 24ul;"] {
         let times = if want.starts_with("offset") { 2 } else { 1 };
         assert_eq!(out.matches(want).count(), times, "{want}\n{out}");

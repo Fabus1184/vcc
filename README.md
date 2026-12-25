@@ -59,7 +59,7 @@ Surprisingly often. Correct builds out of 10, with DeepSeek V4.1 Flash:
 | [`sort`](tests/sort.c): four sorting algorithms | 7 | 5 | 9 |
 | [`bits`](tests/bits.c): SHA-256, float matrices | 7 | 7 | 9 |
 | [`calc`](tests/calc.c): parser, hash table | 13 | 9 | 9 |
-| [`chess`](tests/chess.c): move generator | 13 | 7 | 8 |
+| [`chess`](tests/chess.c): move generator | 13 | 6 | 9 |
 | [`lisp`](tests/lisp.c): interpreter with closures | 31 | 7 | 8 |
 
 The prompt was improved on these programs, so your own code may do worse. Do not ship this.
