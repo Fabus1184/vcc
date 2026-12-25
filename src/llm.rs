@@ -12,6 +12,8 @@ pub const SYSTEM: &str = include_str!("prompt.txt");
 /// call runs, so the large budget is only for answers that did not fit into the small one.
 const BUDGET: u32 = 32_000;
 const LARGE_BUDGET: u32 = 128_000;
+/// Questions with more characters get the large budget at once.
+const LONG: usize = 20_000;
 /// Longest pause in seconds before trying to reach the API again; the first is 1, then they double.
 const PATIENCE: u64 = 32;
 
@@ -107,12 +109,17 @@ impl Chat {
         out
     }
 
+    /// Whether the answer will hardly fit into the usual budget.
+    fn is_long(&self) -> bool {
+        self.messages.iter().filter(|m| m["role"] == "user").any(|m| m["content"].as_str().is_some_and(|c| c.len() > LONG))
+    }
+
     /// One model call. Its cost counts even if the answer is useless.
     pub fn ask(&mut self) -> Res<String> {
         let body = json!({
             "model": self.model,
             "messages": self.messages,
-            "max_tokens": if self.cut_off { LARGE_BUDGET } else { BUDGET },
+            "max_tokens": if self.cut_off || self.is_long() { LARGE_BUDGET } else { BUDGET },
             "reasoning": {"effort": self.effort},
             "usage": {"include": true},
         });

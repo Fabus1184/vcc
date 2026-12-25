@@ -77,6 +77,8 @@ const HELLO: &str = ".Lbody:\n movl $text, %edi\n call puts\n xorl %eax, %eax\n.
 
 #[test]
 fn assembler_errors_go_back() {
+    let r = vcc("label", &[], &["xorl %eax, %eax\n jmp .Lreturn\n"]);
+    assert!(r.ok, "a missing first label is added: {}", r.stderr);
     let r = vcc("asm", &[], &[".Lbody: frob %rax\n", &format!("```asm\n{}```", returns(0))]);
     assert!(r.ok, "{}", r.stderr);
     assert!(r.asked[1].contains("unknown instruction `frob'"));
@@ -176,7 +178,8 @@ fn refuses_to_expose_the_home_directory() {
 #[test]
 fn keeps_functions_in_bounds() {
     for (n, (bad, want)) in [
-        ("nop\n", "must start with the label .Lbody:"),
+        ("nop\n.Lbody: nop\n", "must start with the label .Lbody:"),
+        (".Lbody: subq $16, %rsp\n", "stack frame are already written"),
         (".Lbody: call nowhere\n", "`nowhere' is not defined anywhere"),
         (".Lbody: main: nop\n", "entry, exit and stack frame are already written"),
         (".Lbody: nop\n ret\n", "leave with jmp .Lreturn"),

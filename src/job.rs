@@ -115,12 +115,15 @@ impl Job {
         let name = &self.task.name;
         let drop = [".globl", ".global", ".type", ".size", ".file", ".ident", ".local"];
         let text: String = strip_fence(reply).lines().filter(|l| !drop.iter().any(|d| l.trim_start().split_whitespace().next() == Some(d))).map(|l| format!("{l}\n")).collect();
+        // By far the most common mistake, and one with a single right answer.
+        let text = if text.contains(".Lbody") { text } else { format!(".Lbody:\n{text}") };
         let mut errors = vec![];
         for (n, line) in text.lines().enumerate() {
             let code = line.split('#').next().unwrap();
             let words: Vec<&str> = code.split(|c: char| !(c.is_alphanumeric() || matches!(c, '%' | '_' | '.' | ':' | '$'))).filter(|w| !w.is_empty()).collect();
             let op = words.iter().find(|w| !w.ends_with(':')).copied().unwrap_or("");
-            let frame = matches!(op, "ret" | "retq" | "leave" | "leaveq") || op.starts_with("push") || op.starts_with("pop") || words.contains(&&*format!("{name}:")) || words.contains(&".Lreturn:");
+            let moves_stack = words.last() == Some(&"%rsp") && code.trim_end().ends_with("%rsp") && !op.starts_with("cmp") && !op.starts_with("test");
+            let frame = matches!(op, "ret" | "retq" | "leave" | "leaveq") || op.starts_with("push") || op.starts_with("pop") || moves_stack || words.contains(&&*format!("{name}:")) || words.contains(&".Lreturn:");
             if frame {
                 errors.push(format!("line {}: `{}': entry, exit and stack frame are already written; output only the code in between and leave with jmp .Lreturn", n + 1, code.trim()));
             }
