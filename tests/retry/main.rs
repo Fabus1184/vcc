@@ -1,0 +1,257 @@
+//! The retry loop and --test, against a fake model that plays back fixed replies.
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::Command;
+
+struct Run {
+    ok: bool,
+    stderr: String,
+    /// Request bodies the model received.
+    asked: Vec<String>,
+    dir: PathBuf,
+}
+
+/// Run vcc on `main.c` in a fresh directory; the fake model gives one reply per call.
+fn vcc(name: &str, args: &[&str], replies: &[&str]) -> Run {
+    vcc_on("int puts(const char *); int counter;\nint main(void) { if (0) puts(\"\"); return counter; }\n", name, args, replies)
+}
+
+fn vcc_on(source: &str, name: &str, args: &[&str], replies: &[&str]) -> Run {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("retry").join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.c"), source).unwrap();
+    std::fs::write(dir.join("config.toml"), "openrouter_api_key = \"fake-key\"\n").unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", server.local_addr().unwrap());
+    let replies: Vec<String> = replies.iter().map(|r| r.to_string()).collect();
+    let (send, asked) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for reply in replies {
+            let mut c = BufReader::new(server.accept().unwrap().0);
+            let mut len = 0;
+            loop {
+                let mut l = String::new();
+                c.read_line(&mut l).unwrap();
+                if let Some(n) = l.to_lowercase().strip_prefix("content-length:") {
+                    len = n.trim().parse().unwrap();
+                }
+                if l.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0; len];
+            c.read_exact(&mut body).unwrap();
+            send.send(String::from_utf8(body).unwrap()).unwrap();
+            let text = reply.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+            let json = format!("{{\"choices\":[{{\"message\":{{\"content\":\"{text}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5,\"cost\":0.25}}}}");
+            write!(c.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}", json.len()).unwrap();
+        }
+    });
+    let o = Command::new(env!("CARGO_BIN_EXE_vcc"))
+        .args(["main.c", "-o", "prog"])
+        .args(args)
+        .current_dir(&dir)
+        .env("VCC_API", url)
+        .env("VCC_HOME", &dir)
+        .env("SECRET", "hunter2")
+        .env_remove("OPENROUTER_API_KEY")
+        .output()
+        .unwrap();
+    Run { ok: o.status.success(), stderr: String::from_utf8_lossy(&o.stderr).into_owned(), asked: asked.try_iter().collect(), dir }
+}
+
+fn returns(n: i32) -> String {
+    format!(".Lbody: movl ${n}, %eax\n jmp .Lreturn\n")
+}
+const HELLO: &str = ".Lbody:\n movl $text, %edi\n call puts\n xorl %eax, %eax\n.section .rodata\ntext: .string \"hi\"\n";
+
+#[test]
+fn assembler_errors_go_back() {
+    let r = vcc("asm", &[], &[".Lbody: frob %rax\n", &format!("```asm\n{}```", returns(0))]);
+    assert!(r.ok, "{}", r.stderr);
+    assert!(r.asked[1].contains("unknown instruction `frob'"));
+    let ledger = std::fs::read_to_string(r.dir.join("costs.jsonl")).unwrap();
+    assert_eq!(ledger.lines().count(), 2);
+    assert!(r.stderr.contains("$0.50000"), "{}", r.stderr);
+}
+
+#[test]
+fn failed_tests_go_back() {
+    let r = vcc("test", &["--test", "$PROG > /tmp/out; echo got $?; [ \"$(cat /tmp/out)\" = hi ]"], &[&returns(7), HELLO]);
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(r.asked.len(), 2);
+    assert!(r.asked[1].contains("got 7") && r.asked[1].contains("exited with code 1"), "{}", r.asked[1]);
+    assert_eq!(Command::new(r.dir.join("prog")).output().unwrap().stdout, b"hi\n");
+}
+
+#[test]
+fn gives_up_without_writing_a_program() {
+    let r = vcc("giveup", &["--cache", "--test", "$PROG"], &[&returns(1), &returns(2), &returns(3), &returns(4)]);
+    assert!(!r.ok && r.stderr.contains("still fails after 3 rounds"), "{}", r.stderr);
+    assert!(!r.dir.join("prog").exists() && std::fs::read_dir(r.dir.join("cache")).is_err());
+    let r = vcc("stands", &["--test", "$PROG"], &[&returns(1), "unchanged"]);
+    assert!(!r.ok && r.stderr.contains("stands by every function"), "{}", r.stderr);
+    let r = vcc("blames", &["--test", "$PROG"], &[&returns(1), "error: main returns 1"]);
+    assert!(!r.ok && r.stderr.contains("blames the C source: main returns 1"), "{}", r.stderr);
+    let bad = ".Lbody: frob\n";
+    let r = vcc("asm-giveup", &[], &[bad, bad, bad, bad]);
+    assert!(!r.ok && r.stderr.contains("after 4 attempts"), "{}", r.stderr);
+}
+
+#[test]
+fn reports_crashes_and_hangs() {
+    let r = vcc("crash", &["--test", "$PROG"], &[".Lbody: movl 0, %eax\n", "error: the source is wrong"]);
+    assert!(r.asked[1].contains("SIGSEGV"), "{}", r.asked[1]);
+    assert!(!r.ok && r.stderr.contains("the source is wrong"));
+    let r = vcc("hang", &["--test", "$PROG"], &[".Lbody: jmp .Lbody\n", &returns(0)]);
+    assert!(r.ok && (r.asked[1].contains("did not finish") || r.asked[1].contains("signal")), "{}", r.asked[1]);
+}
+
+#[test]
+fn limits_output() {
+    let flood = ".Lbody:\n1: movl $text, %edi\n call puts\n jmp 1b\n.section .rodata\ntext: .string \"spam spam spam spam\"\n";
+    let r = vcc("flood", &["--test", "$PROG"], &[flood, &returns(0)]);
+    assert!(r.ok, "{}", r.stderr);
+    assert!(r.asked[1].len() < 20_000 && r.asked[1].contains("[...]"));
+}
+
+/// The sandbox: no key, no environment, no home, no network, nothing writable but /tmp.
+#[test]
+fn sandboxed() {
+    let probe = "cat config.toml; echo \"env[$SECRET]\"; ls /home /root 2>/dev/null; touch here && echo WRITABLE; echo x > /tmp/f && echo tmp-ok; cat main.c; tail -n +3 /proc/net/dev; false";
+    let r = vcc("sandbox", &["--test", probe], &[&returns(0), "error: done"]);
+    // Only what came after the command itself, which is quoted in the report.
+    let seen = r.asked[1].rsplit("false\\n").next().unwrap().split("The test exited").next().unwrap();
+    assert!(!seen.contains("fake-key") && seen.contains("env[]") && !seen.contains("WRITABLE"), "{seen}");
+    assert!(seen.contains("tmp-ok") && seen.contains("int counter;"), "{seen}");
+    assert!(!seen.contains("eth") && !seen.contains("enp") && !seen.contains("wl"), "{seen}");
+}
+
+#[test]
+fn refuses_to_expose_the_home_directory() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("retry").join("home");
+    std::fs::create_dir_all(dir.join("user")).unwrap();
+    std::fs::write(dir.join("t.s"), ".globl main\nmain: xorl %eax, %eax\n ret\n").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_vcc")).args(["t.s", "--test", "$PROG"]).current_dir(&dir).env("HOME", dir.join("user")).output().unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("home directory"));
+}
+
+/// Answers that assemble but reach outside their function.
+#[test]
+fn keeps_functions_in_bounds() {
+    for (n, (bad, want)) in [
+        ("nop\n", "must start with the label .Lbody:"),
+        (".Lbody: call nowhere\n", "`nowhere' is not defined anywhere"),
+        (".Lbody: main: nop\n", "entry, exit and stack frame are already written"),
+        (".Lbody: nop\n ret\n", "leave with jmp .Lreturn"),
+        (".Lbody: pushq %rax\n", "already written"),
+        (".Lbody: movl $1, %r12d\n", "callee-saved"),
+        (".Lbody: nop\n .data\nx: .long 1\n", "must not define variables"),
+        (".Lbody: nop\ncounter: nop\n", "`counter' exists already"),
+        (".Lbody: nop\n .globl other\n .section .rodata\nx: .long y\n", "`y' is not defined anywhere"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = vcc(&format!("bounds{n}"), &[], &[bad, &returns(0)]);
+        assert!(r.ok && r.asked[1].contains(want), "{want}: {:?}\n{}", r.asked, r.stderr);
+    }
+}
+
+#[test]
+fn remembers_functions() {
+    // Without --cache nothing is kept.
+    let r = vcc("no-cache", &[], &[&returns(3)]);
+    assert!(r.ok && !r.dir.join("cache").exists(), "{}", r.stderr);
+    let r = vcc("cache", &["--cache"], &[&returns(3)]);
+    assert!(r.ok, "{}", r.stderr);
+    let again = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_vcc")).args(["main.c", "-o", "prog2"]).args(args).current_dir(&r.dir).env("VCC_API", "http://127.0.0.1:1/").env("VCC_HOME", &r.dir).env_remove("OPENROUTER_API_KEY").output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let (ok, err) = again(&["--cache"]);
+    assert!(ok && err.contains("1 function (1 cached), 0 model calls"), "{err}");
+    assert_eq!(Command::new(r.dir.join("prog2")).status().unwrap().code(), Some(3));
+    // Nor is anything reused without it, or with other options.
+    assert!(!again(&[]).0);
+    assert!(!again(&["--cache", "--effort", "high"]).0);
+    // Passing a test keeps the entry, failing one throws it out.
+    assert!(again(&["--cache", "--test", "$PROG; [ $? = 3 ]"]).0 && again(&["--cache"]).0);
+    assert!(!again(&["--cache", "--test", "$PROG"]).0);
+    assert!(!again(&["--cache"]).0);
+}
+
+/// The frame, parameter stores and exits vcc writes itself, called from code by gcc.
+/// The stand-in body finds everything where the prompt says it is.
+#[test]
+fn frames_fit_the_abi() {
+    const TYPES: &str = "#include <stdarg.h>\nstruct ints { long a; char b; }; struct mixed { double a; int b; }; struct fl { float a, b, c; }; struct tiny { char a[3]; }; struct big { long a[3]; };\n";
+    const LIST: &str = "char p0, short p1, int p2, float p3, struct ints p4, struct mixed p5, double p6, struct big p7, unsigned char p8, struct fl p9, struct tiny p10, long p11, _Bool p12, struct ints p13, float p14, double p15, double p16, double p17, double p18";
+    let functions = [
+        ("many", format!("{TYPES} char out[19 * 24]; void *memcpy(void *, const void *, unsigned long);\nstruct big many({LIST}) {{ memcpy(out, &p0, 1); return p7; }}")),
+        ("va", format!("{TYPES} void take(va_list ap);\nvoid va(int p0, double p1, struct big p2, ...) {{ va_list ap; va_start(ap, p2); take(ap); }}")),
+    ];
+    let mut dirs = vec![];
+    for (name, source) in &functions {
+        let shown = vcc_on(source, &format!("abi-{name}-prompt"), &["--prompts"], &[]).dir;
+        let out = Command::new(env!("CARGO_BIN_EXE_vcc")).args(["--prompts", "main.c"]).current_dir(&shown).output().unwrap();
+        let prompt = String::from_utf8(out.stdout).unwrap();
+        // "  -8(%rbp): p, 8 bytes"
+        let slots: Vec<(String, String, u32)> = prompt
+            .lines()
+            .filter_map(|l| {
+                let (at, rest) = l.strip_prefix("  ")?.split_once(": ")?;
+                let (n, size) = rest.strip_suffix(" bytes")?.split_once(", ")?;
+                at.ends_with("(%rbp)").then(|| (n.to_string(), at.to_string(), size.parse().unwrap()))
+            })
+            .collect();
+        let slot = |n: &str| slots.iter().find(|s| s.0 == n).unwrap_or_else(|| panic!("no {n} in\n{prompt}")).1.clone();
+        let mut body = String::from(".Lbody:\n");
+        if *name == "many" {
+            for i in 0..19 {
+                let (_, at, size) = slots.iter().find(|s| s.0 == format!("p{i}")).unwrap();
+                body += &format!(" leaq {at}, %rsi\n leaq out+{}(%rip), %rdi\n movl ${size}, %edx\n call memcpy\n", i * 24);
+            }
+            body += &format!(" movq {}, %rdi\n leaq {}, %rsi\n movl $24, %edx\n call memcpy\n xorl %eax, %eax\n jmp .Lreturn\n", slot("address of the space for the result"), slot("p7"));
+        } else {
+            let value = |key: &str| prompt.split(&format!("{key} = ")).nth(1).unwrap().split([',', '\n']).next().unwrap().replace("the address ", "");
+            let ap = |off: i64| format!("{}(%rbp)", slot("ap").split('(').next().unwrap().parse::<i64>().unwrap() + off);
+            body = format!(
+                ".Lbody: movl ${}, {}\n movl ${}, {}\n leaq {}, %rax\n movq %rax, {}\n leaq {}, %rax\n movq %rax, {}\n leaq {}, %rdi\n call take\n",
+                value("gp_offset"), ap(0), value("fp_offset"), ap(4), value("overflow_arg_area"), ap(8), slot("register save area"), ap(16), ap(0)
+            );
+        }
+        let r = vcc_on(source, &format!("abi-{name}"), &["-c", "-o", "f.o"], &[&body]);
+        assert!(r.ok, "{}\n{prompt}", r.stderr);
+        dirs.push(r.dir.join("f.o"));
+    }
+    let caller = format!(
+        r#"{TYPES}
+#include <stdio.h>
+#include <string.h>
+extern char out[]; struct big many({LIST}); void va(int, double, struct big, ...);
+void take(va_list ap) {{
+    for (int i = 0; i < 8; i++) {{ if (va_arg(ap, int) != 100 + i) printf("int %d wrong\n", i); if (va_arg(ap, double) != i + .5) printf("double %d wrong\n", i); }}
+    struct big b = va_arg(ap, struct big); if (b.a[2] != 33) puts("struct wrong");
+    puts("took");
+}}
+int main(void) {{
+    char p0 = -5; short p1 = -300; int p2 = 70000; float p3 = 1.5f; struct ints p4 = {{ 4, 5 }}; struct mixed p5 = {{ 5.5, 6 }}; double p6 = 6.5; struct big p7 = {{ {{ 71, 72, 73 }} }};
+    unsigned char p8 = 200; struct fl p9 = {{ 9, 10, 11 }}; struct tiny p10 = {{ "ab" }}; long p11 = 1L << 40; _Bool p12 = 1; struct ints p13 = {{ 13, 14 }}; float p14 = 14.5f; double p15 = 15.5, p16 = 16.5, p17 = 17.5, p18 = 18.5;
+    struct big r = many(p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17, p18);
+    if (memcmp(&r, &p7, 24)) puts("result wrong");
+#define CHECK(n, size) if (memcmp(out + n * 24, &p##n, size)) puts("p" #n " wrong");
+    CHECK(0, 1) CHECK(1, 2) CHECK(2, 4) CHECK(3, 4) CHECK(4, 9) CHECK(5, 12) CHECK(6, 8) CHECK(7, 24) CHECK(8, 1) CHECK(9, 12) CHECK(10, 3) CHECK(11, 8) CHECK(12, 1) CHECK(13, 9) CHECK(14, 4) CHECK(15, 8) CHECK(16, 8) CHECK(17, 8) CHECK(18, 8)
+    va(1, 2.5, p7, 100, .5, 101, 1.5, 102, 2.5, 103, 3.5, 104, 4.5, 105, 5.5, 106, 6.5, 107, 7.5, (struct big){{ {{ 31, 32, 33 }} }});
+    return 0;
+}}"#
+    );
+    let dir = dirs[0].parent().unwrap();
+    std::fs::write(dir.join("caller.c"), caller).unwrap();
+    let o = Command::new("gcc").args(["-w", "caller.c", "-o", "caller"]).args(&dirs).current_dir(dir).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = Command::new(dir.join("caller")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "took\n");
+}

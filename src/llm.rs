@@ -10,7 +10,12 @@ pub const MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
 pub const SYSTEM: &str = include_str!("prompt.txt");
 const API: &str = "https://openrouter.ai/api/v1/chat/completions";
 
-/// config.toml and costs.jsonl live in the project directory.
+/// $VCC_API points the tests at a fake server.
+fn api() -> String {
+    std::env::var("VCC_API").unwrap_or(API.into())
+}
+
+/// config.toml, costs.jsonl and cache/ live in the project directory.
 pub fn home() -> PathBuf {
     std::env::var_os("VCC_HOME").unwrap_or(env!("CARGO_MANIFEST_DIR").into()).into()
 }
@@ -49,18 +54,27 @@ pub struct Chat {
     pub effort: String,
     pub key: String,
     pub file: String,
-    /// Print the whole conversation to stderr.
-    pub show: bool,
     pub messages: Vec<Value>,
+    /// The model's thinking, by the index of the message it led to.
+    pub thoughts: Vec<(usize, String)>,
     pub usage: Usage,
 }
 
 impl Chat {
     pub fn say(&mut self, role: &str, text: &str) {
-        if self.show {
-            eprintln!("----- {role} -----\n{}", text.trim_end());
-        }
         self.messages.push(json!({"role": role, "content": text}));
+    }
+
+    /// The conversation, for --chat.
+    pub fn transcript(&self) -> String {
+        let mut out = String::new();
+        for (i, m) in self.messages.iter().enumerate() {
+            if let Some((_, t)) = self.thoughts.iter().find(|t| t.0 == i) {
+                out += &format!("----- assistant, thinking -----\n{}\n", t.trim_end());
+            }
+            out += &format!("----- {} -----\n{}\n", m["role"].as_str().unwrap_or(""), m["content"].as_str().unwrap_or("").trim_end());
+        }
+        out
     }
 
     /// One model call. Its cost is logged before anything else can go wrong.
@@ -68,12 +82,12 @@ impl Chat {
         let body = json!({
             "model": self.model,
             "messages": self.messages,
-            "max_tokens": 64000,
+            "max_tokens": 32000,
             "reasoning": {"effort": self.effort},
             "usage": {"include": true},
         });
         let start = Instant::now();
-        let mut response = ureq::post(API)
+        let mut response = ureq::post(api())
             .config()
             .timeout_global(Some(Duration::from_secs(600)))
             .http_status_as_error(false)
@@ -102,12 +116,10 @@ impl Chat {
         }
         let choice = &reply["choices"][0];
         let content = choice["message"]["content"].as_str().unwrap_or("").to_string();
-        if self.show {
-            if let Some(r) = choice["message"]["reasoning"].as_str() {
-                eprintln!("----- assistant, thinking -----\n{}", r.trim_end());
-            }
-        }
         self.say("assistant", &content);
+        if let Some(r) = choice["message"]["reasoning"].as_str() {
+            self.thoughts.push((self.messages.len() - 1, r.into()));
+        }
         if choice["finish_reason"] == "length" {
             return Err("the model ran out of output tokens".into());
         }

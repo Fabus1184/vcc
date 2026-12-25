@@ -1,4 +1,5 @@
 config.toml
 costs.jsonl
+cache/
 target/
 /vcc

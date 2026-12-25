@@ -1,0 +1,14 @@
+x = 42
+y = -6
+ans = -2
+ans = -10
+error: no variable 'z' (0 so far)
+ans = 1
+big = 12000000000
+error: missing )
+ans = 3
+x = 4242
+ans             3  1 reads, 4 writes
+big   12000000000  0 reads, 1 writes
+x            4242  3 reads, 2 writes
+y              -6  1 reads, 1 writes

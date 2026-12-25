@@ -1110,3 +1110,61 @@ pub fn assemble(name: &str, text: &str) -> Res<Obj> {
     };
     Err(errors.iter().take(40).map(show).collect::<Vec<_>>().join("\n"))
 }
+
+/// Make every label private to one function: `.L5` becomes `.Lmain.5`.
+/// The function's own name and numeric labels stay.
+pub fn relabel(text: &str, function: &str) -> String {
+    let c: Vec<char> = text.chars().collect();
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+    // Pieces of text; the flag marks words outside strings and comments.
+    let mut pieces: Vec<(String, bool)> = vec![];
+    let mut i = 0;
+    while i < c.len() {
+        let start = i;
+        if word(c[i]) {
+            while i < c.len() && word(c[i]) {
+                i += 1;
+            }
+            pieces.push((c[start..i].iter().collect(), true));
+            continue;
+        }
+        match c[i] {
+            '"' => {
+                i += 1;
+                while i < c.len() && c[i] != '"' && c[i] != '\n' {
+                    i += if c[i] == '\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            '#' => {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '/' if c.get(i + 1) == Some(&'*') => {
+                i += 2;
+                while i < c.len() && !(c[i - 1] == '*' && c[i] == '/' && i > start + 2) {
+                    i += 1;
+                }
+                i += 1;
+            }
+            // Registers and character constants are not labels.
+            '%' | '\'' => {
+                i += 1;
+                while i < c.len() && word(c[i]) {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+        i = i.min(c.len());
+        pieces.push((c[start..i].iter().collect(), false));
+    }
+    let labels: std::collections::HashSet<String> = (0..pieces.len())
+        .filter(|&i| pieces[i].1 && pieces[i].0 != function && !pieces[i].0.starts_with(|c: char| c.is_ascii_digit()))
+        .filter(|&i| pieces[i + 1..].iter().find(|p| !p.0.trim().is_empty() || p.0 == "\n").is_some_and(|p| p.0 == ":"))
+        .map(|i| pieces[i].0.clone())
+        .collect();
+    let rename = |(p, is_word): &(String, bool)| if *is_word && labels.contains(p) { format!(".L{function}.{}", p.trim_start_matches(".L")) } else { p.clone() };
+    pieces.iter().map(rename).collect()
+}

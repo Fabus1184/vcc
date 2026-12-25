@@ -268,15 +268,15 @@ fn preprocesses() {
         ("#if -1 > 0u && 0x10 == 16 && 'a' == 97 && (2 ? 1 : 0) && ~0 == -1 && 1 << 3 == 8\nyes\n#endif", "yes"),
         ("#if 0\n#if 1\na\n#endif\ndon't\n#elif 1\nb\n#else\nc\n#endif", "b"),
         ("#include \"inc.h\"\n#include \"inc.h\"\nend", "int from_header;\nend"),
-        ("#include <stdio.h>\n#include <errno.h>\nint x = EOF; int *p = &errno; FILE *f = stdout;", "#include <stdio.h>\n#include <errno.h>\nint x = (-1); int *p = &(*__errno_location ()); FILE *f = stdout;"),
-        ("#include <limits.h>\n#include <stdbool.h>\nINT_MAX PATH_MAX true", "#include <limits.h>\n#include <stdbool.h>\n2147483647 4096 1"),
+        ("#include <stdio.h>\n#include <errno.h>\nint x = EOF; int *p = &errno; FILE *f = stdout;", "END int x = (-1); int *p = &(*__errno_location ()); FILE *f = stdout;"),
+        ("#include <limits.h>\n#include <stdbool.h>\nINT_MAX PATH_MAX true", "END 2147483647 4096 1"),
         ("a /* c\nc */ b // d\n\"/* s */\" \\\n  e", "a b\n\"/* s */\" e"),
         ("#define NEG -1\n-NEG +NEG", "- -1 +-1"),
         ("__LINE__\n__LINE__", "1\n2"),
         ("#if __has_include(<stdio.h>) && !__has_include(\"nope.h\")\nyes\n#endif", "yes"),
     ] {
         let got = e(src);
-        if want.starts_with("macro") { assert!(got.contains(want), "{got}") } else { assert_eq!(got, want, "for:\n{src}") }
+        if let Some(end) = want.strip_prefix("END ") { assert!(got.ends_with(end), "{got}") } else if want.starts_with("macro") { assert!(got.contains(want), "{got}") } else { assert_eq!(got, want, "for:\n{src}") }
     }
     assert!(e("#error stop here").contains("t.c:1: error: #error stop here"));
     assert!(e("#if 1\n").contains("unterminated #if"));
@@ -290,6 +290,7 @@ fn reads_system_headers() {
     let headers = "assert ctype errno fcntl fenv float inttypes limits locale math netdb poll pthread regex setjmp signal stdalign stdarg stdbool stddef stdint stdio stdlib stdnoreturn string strings time unistd wchar wctype sys/stat sys/types sys/socket sys/time sys/wait sys/mman sys/ioctl netinet/in arpa/inet termios dirent dlfcn";
     for h in headers.split(' ') {
         std::fs::write(&f, format!("#include <{h}.h>\nint x;\n")).unwrap();
-        assert_eq!(ok(VCC, &["-E", s(&f)]), format!("#include <{h}.h>\nint x;\n"));
+        // No functions, so this never asks the model.
+        ok(VCC, &["-c", s(&f), "-o", s(&f.with_extension("o"))]);
     }
 }

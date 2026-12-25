@@ -1,0 +1,207 @@
+//! One function on its way through the model: ask, check, retry, remember.
+use crate::asm;
+use crate::cc::Task;
+use crate::elf::{Place, WRITE};
+use crate::llm::{self, Chat};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+type Res<T> = Result<T, String>;
+
+const RETRIES: u32 = 3;
+
+/// The C compiler may use these for struct copies and the like.
+const HELPERS: [&str; 4] = ["memcpy", "memset", "memmove", "memcmp"];
+
+pub struct Job {
+    pub file: String,
+    pub task: Task,
+    pub chat: Chat,
+    /// The accepted assembly, ready to go into the file's.
+    pub asm: String,
+    /// The model's words for it.
+    reply: String,
+    pub cached: bool,
+    /// Why the model thinks the C source itself fails the test.
+    pub blames_source: Option<String>,
+    pub verbose: bool,
+}
+
+impl Job {
+    pub fn new(file: &str, task: Task, mut chat: Chat, verbose: bool) -> Job {
+        chat.say("system", llm::SYSTEM);
+        chat.say("user", &task.prompt);
+        Job { file: file.into(), task, chat, asm: String::new(), reply: String::new(), cached: false, blames_source: None, verbose }
+    }
+
+    fn fail<T>(&self, m: &str) -> Res<T> {
+        Err(format!("{}: function `{}': {m}", self.file, self.task.name))
+    }
+
+    /// First compilation, from the cache if wanted and possible.
+    pub fn start(&mut self, cache: bool) -> Res<()> {
+        if cache {
+            if let Some((reply, asm)) = self.recall().and_then(|r| self.check(&r).ok().map(|a| (r, a))) {
+                self.chat.say("assistant", &reply);
+                (self.reply, self.asm, self.cached) = (reply, asm, true);
+                return Ok(());
+            }
+        }
+        self.converse(false)
+    }
+
+    /// Ask until the assembler accepts the answer.
+    fn converse(&mut self, may_keep: bool) -> Res<()> {
+        let mut tries = 0;
+        loop {
+            let reply = self.chat.ask().or_else(|e| self.fail(&e))?;
+            let text = reply.trim();
+            if may_keep && text.trim_matches(['`', '.', '\n']).eq_ignore_ascii_case("unchanged") {
+                return Ok(());
+            }
+            if let Some(m) = text.strip_prefix("error:") {
+                if may_keep {
+                    // One function cannot judge the whole program; others may still be at fault.
+                    self.blames_source = Some(m.trim().into());
+                    return Ok(());
+                }
+                return self.fail(&format!("the model says:{m}"));
+            }
+            match self.check(&reply) {
+                Ok(asm) => {
+                    self.cached = false;
+                    (self.reply, self.asm) = (reply, asm);
+                    return Ok(());
+                }
+                Err(e) if tries == RETRIES => return self.fail(&format!("still broken after {} attempts:\n{e}", tries + 1)),
+                Err(e) => self.complain(&format!("The assembler rejected this:\n{e}\n\nAnswer with your complete corrected code.")),
+            }
+            tries += 1;
+        }
+    }
+
+    fn complain(&mut self, message: &str) {
+        if self.verbose {
+            eprintln!("vcc: {}: function `{}': retrying:\n{message}\n", self.file, self.task.name);
+        }
+        self.chat.say("user", message);
+    }
+
+    /// The finished program failed its test; have another look at this function.
+    pub fn reconsider(&mut self, report: &str) -> Res<()> {
+        self.blames_source = None;
+        self.complain(&format!(
+            "The whole program was built and its test failed:\n{report}\n\nThe fault may be in this function or in another one. Compare your assembly with the C source step by step. If it does exactly what the source says, answer with the single word: unchanged\nOtherwise answer with your complete corrected code. Never work around the test. If the C source itself is what fails the test, answer with a line starting with error: instead."
+        ));
+        self.converse(true)
+    }
+
+    /// Assemble the answer on its own and see that it stays within its bounds.
+    fn check(&self, reply: &str) -> Res<String> {
+        let name = &self.task.name;
+        let drop = [".globl", ".global", ".type", ".size", ".file", ".ident", ".local"];
+        let text: String = strip_fence(reply).lines().filter(|l| !drop.iter().any(|d| l.trim_start().split_whitespace().next() == Some(d))).map(|l| format!("{l}\n")).collect();
+        let mut errors = vec![];
+        for (n, line) in text.lines().enumerate() {
+            let code = line.split('#').next().unwrap();
+            let words: Vec<&str> = code.split(|c: char| !(c.is_alphanumeric() || matches!(c, '%' | '_' | '.' | ':' | '$'))).filter(|w| !w.is_empty()).collect();
+            let op = words.iter().find(|w| !w.ends_with(':')).copied().unwrap_or("");
+            let frame = matches!(op, "ret" | "retq" | "leave" | "leaveq") || op.starts_with("push") || op.starts_with("pop") || words.contains(&&*format!("{name}:")) || words.contains(&".Lreturn:");
+            if frame {
+                errors.push(format!("line {}: `{}': entry, exit and stack frame are already written; output only the code in between and leave with jmp .Lreturn", n + 1, code.trim()));
+            }
+            if words.iter().any(|w| ["%rbx", "%ebx", "%bx", "%bl", "%r12", "%r13", "%r14", "%r15"].iter().any(|r| w.starts_with(r))) {
+                errors.push(format!("line {}: `{}': callee-saved registers are not saved here, use the stack frame", n + 1, code.trim()));
+            }
+        }
+        if !text.trim_start().starts_with(".Lbody:") {
+            errors.push("the code must start with the label .Lbody: followed by the first statement of the function".into());
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("\n"));
+        }
+        let text = format!("{name}:\n{}{text}    .text\n.Lreturn:\n{}", self.task.enter, self.task.leave);
+        let obj = asm::assemble(&format!("{name}.s"), &format!("{text}{}", self.task.constants))?;
+        for s in &obj.syms {
+            let known = self.task.symbols.contains(&s.name);
+            if s.place == Place::Undef && !known && !HELPERS.contains(&s.name.as_str()) {
+                errors.push(format!("`{}' is not defined anywhere and the function does not use it", s.name));
+            }
+            if s.place != Place::Undef && known && s.name != *name {
+                errors.push(format!("`{}' exists already, do not define it", s.name));
+            }
+        }
+        if obj.secs.iter().any(|s| s.flags & WRITE != 0 && s.size > 0) {
+            errors.push("the function must not define variables; use stack slots".into());
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("\n"));
+        }
+        let global = if self.task.global { format!("    .globl {name}\n") } else { String::new() };
+        let body = asm::relabel(&format!("{text}    .text\n    .size {name}, .-{name}\n{}", self.task.constants), name);
+        Ok(format!("\n    .text\n{global}    .type {name}, @function\n{body}"))
+    }
+
+    // ----- cache
+
+    fn key(&self) -> Value {
+        json!({"model": self.chat.model, "effort": self.chat.effort, "system": llm::SYSTEM, "prompt": self.task.prompt})
+    }
+
+    fn path(&self) -> PathBuf {
+        // FNV-1a; the file repeats the whole key, so a collision is only a miss.
+        let hash = self.key().to_string().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        llm::home().join("cache").join(format!("{hash:016x}.json"))
+    }
+
+    fn recall(&self) -> Option<String> {
+        let v: Value = serde_json::from_slice(&std::fs::read(self.path()).ok()?).ok()?;
+        if v["key"] == self.key() { v["reply"].as_str().map(String::from) } else { None }
+    }
+
+    pub fn remember(&self) {
+        let path = self.path();
+        if self.cached && path.exists() {
+            return;
+        }
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let r = std::fs::create_dir_all(path.parent().unwrap())
+            .and_then(|_| std::fs::write(&tmp, json!({"key": self.key(), "reply": self.reply}).to_string()))
+            .and_then(|_| std::fs::rename(&tmp, &path));
+        if let Err(e) = r {
+            eprintln!("vcc: warning: could not write the cache: {e}");
+        }
+    }
+
+    pub fn forget(&self) {
+        let _ = std::fs::remove_file(self.path());
+    }
+}
+
+/// Models like Markdown even when told not to.
+fn strip_fence(s: &str) -> String {
+    let body = s.find("```").and_then(|a| {
+        let rest = &s[a + 3..];
+        let rest = &rest[rest.find('\n')? + 1..];
+        Some(&rest[..rest.find("```").unwrap_or(rest.len())])
+    });
+    format!("{}\n", body.unwrap_or(s).trim_end())
+}
+
+/// Run something on every job, a few at a time. All errors are collected.
+pub fn each(jobs: &mut [Job], f: impl Fn(&mut Job) -> Res<()> + Sync) -> Res<()> {
+    let queue = std::sync::Mutex::new(jobs.iter_mut());
+    let errors = std::sync::Mutex::new(vec![]);
+    std::thread::scope(|s| {
+        for _ in 0..16 {
+            s.spawn(|| loop {
+                let Some(job) = queue.lock().unwrap().next() else { return };
+                if let Err(e) = f(job) {
+                    errors.lock().unwrap().push(e);
+                }
+            });
+        }
+    });
+    let errors = errors.into_inner().unwrap();
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
+}

@@ -13,5 +13,13 @@ ureq = { version = "3", features = ["json"] }
 opt-level = 1
 
 [[test]]
+name = "frontend"
+path = "tests/frontend/main.rs"
+
+[[test]]
+name = "retry"
+path = "tests/retry/main.rs"
+
+[[test]]
 name = "toolchain"
 path = "tests/toolchain/main.rs"

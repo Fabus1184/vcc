@@ -1,13 +1,17 @@
-//! vcc, the vibe C compiler: our own preprocessor, assembler and linker, with a
-//! language model where the compiler should be.
+//! vcc, the vibe C compiler: our own preprocessor, type checker, assembler and
+//! linker, with a language model where the code generator should be.
 mod asm;
+mod cc;
 mod elf;
 mod insn;
+mod job;
 mod link;
 mod llm;
 mod pp;
+mod sandbox;
+mod types;
 
-use link::LinkError;
+use job::Job;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -20,16 +24,19 @@ const HELP: &str = "usage: vcc [options] file...
   -S            stop after vibing, write assembly
   -c            stop after assembling, write objects
   -D N[=V] -U N -I DIR -l LIB
+  --test CMD    run a shell command on the finished program ($PROG), sandboxed;
+                if it fails, its output goes back to the model
   -v            show the errors that are sent back to the model
+  --prompts     show what the model would be asked, without asking it
+  --cache       reuse functions accepted in earlier --cache builds, and keep new ones
   --chat        show the exact conversation with the model
   --model ID    OpenRouter model (or $VCC_MODEL)
   --effort E    how hard the model thinks: none, low (default), medium, high
-  --save-asm F  also write the assembly here (one .c file)
   --costs       show what all model calls so far have cost
-  -E --keep-system also prints the contents of system headers
   -O*, -g, -W*, -std=* are accepted and ignored";
 
-const RETRIES: u64 = 3;
+/// Rounds of feedback from --test.
+const TEST_ROUNDS: u32 = 3;
 
 #[derive(Default)]
 struct Opts {
@@ -42,8 +49,9 @@ struct Opts {
     libs: Vec<String>,
     verbose: bool,
     chat: bool,
-    keep_system: bool,
-    save_asm: Option<PathBuf>,
+    prompts: bool,
+    cache: bool,
+    test: Option<String>,
     model: String,
     effort: String,
 }
@@ -65,8 +73,9 @@ fn parse_args() -> Res<Option<Opts>> {
             "-E" | "-S" | "-c" => o.stop = a.chars().nth(1),
             "-v" => o.verbose = true,
             "--chat" => o.chat = true,
-            "--keep-system" => o.keep_system = true,
-            "--save-asm" => o.save_asm = Some(value("")?.into()),
+            "--prompts" => o.prompts = true,
+            "--cache" => o.cache = true,
+            "--test" => o.test = Some(value("")?),
             "--model" => o.model = value("")?,
             "--effort" => {
                 o.effort = value("")?;
@@ -102,57 +111,10 @@ fn parse_args() -> Res<Option<Opts>> {
     if o.stop.is_some() && o.output.is_some() && o.files.len() > 1 {
         return Err("-o with -E, -S or -c needs exactly one input file".into());
     }
+    if o.stop.is_some() && o.test.is_some() {
+        return Err("--test needs a finished program, so it does not go with -E, -S or -c".into());
+    }
     Ok(Some(o))
-}
-
-/// One C file and the conversation that compiles it.
-struct Unit {
-    src: String,
-    chat: llm::Chat,
-    asm: String,
-    verbose: bool,
-}
-
-impl Unit {
-    /// Ask until the assembler accepts the answer.
-    fn compile(&mut self) -> Res<elf::Obj> {
-        loop {
-            let reply = self.chat.ask().map_err(|e| format!("{}: {e}", self.src))?;
-            self.asm = strip_fence(&reply);
-            if self.asm.trim_start().starts_with("error:") {
-                let lines: Vec<String> = self.asm.trim().lines().map(|l| format!("{}: {l}", self.src)).collect();
-                return Err(lines.join("\n"));
-            }
-            let name = Path::new(&self.src).with_extension("s");
-            match asm::assemble(&name.file_name().unwrap_or_default().to_string_lossy(), &self.asm) {
-                Ok(o) => return Ok(o),
-                Err(e) => self.complain("The assembler", &e)?,
-            }
-        }
-    }
-
-    /// Send errors back to the model, or give up when the retries are used up.
-    fn complain(&mut self, tool: &str, errors: &str) -> Res<()> {
-        let n = self.chat.usage.calls;
-        if n > RETRIES {
-            return Err(format!("{}: still broken after {n} attempts:\n{errors}", self.src));
-        }
-        if self.verbose {
-            eprintln!("vcc: {}: {tool} is unhappy, retrying:\n{errors}", self.src);
-        }
-        self.chat.say("user", &format!("{tool} rejected this:\n{errors}\nAnswer with the complete corrected assembly file."));
-        Ok(())
-    }
-}
-
-/// Models like Markdown even when told not to.
-fn strip_fence(s: &str) -> String {
-    let body = s.find("```").and_then(|a| {
-        let rest = &s[a + 3..];
-        let rest = &rest[rest.find('\n')? + 1..];
-        Some(&rest[..rest.find("```").unwrap_or(rest.len())])
-    });
-    format!("{}\n", body.unwrap_or(s).trim_end())
 }
 
 fn write(path: &Path, data: &[u8]) -> Res<()> {
@@ -169,114 +131,118 @@ fn write_exe(path: &Path, data: &[u8]) -> Res<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
 }
 
-fn build(o: &Opts, units: &mut Vec<Unit>) -> Res<()> {
-    let output = |f: &str, ext: &str| o.output.clone().unwrap_or_else(|| Path::new(Path::new(f).file_name().unwrap()).with_extension(ext));
-    // Preprocess everything first: errors there cost nothing.
-    for f in o.files.iter().filter(|f| f.ends_with(".c")) {
-        let (code, warnings) = pp::preprocess(Path::new(f), &o.dirs, &o.defs, o.keep_system)?;
-        warnings.iter().for_each(|w| eprintln!("{w}"));
-        if o.stop == Some('E') {
-            match &o.output {
-                Some(p) => write(p, code.as_bytes())?,
-                None => print!("{code}"),
-            }
-            continue;
-        }
-        let mut chat = llm::Chat {
-            model: o.model.clone(),
-            effort: o.effort.clone(),
-            key: llm::api_key()?,
-            file: f.clone(),
-            show: o.chat,
-            messages: vec![],
-            usage: Default::default(),
-        };
-        chat.say("system", llm::SYSTEM);
-        chat.say("user", &code);
-        units.push(Unit { src: f.clone(), chat, asm: String::new(), verbose: o.verbose });
-    }
-    if o.stop == Some('E') {
-        return Ok(());
-    }
+/// A C file: its data and the range of its functions in the job list.
+struct Unit {
+    file: String,
+    data: String,
+    jobs: std::ops::Range<usize>,
+}
 
-    let results: Vec<Res<elf::Obj>> = std::thread::scope(|s| {
-        let threads: Vec<_> = units.iter_mut().map(|u| s.spawn(|| u.compile())).collect();
-        threads.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("internal error".into()))).collect()
-    });
-    if let (Some(p), [u]) = (&o.save_asm, &units[..]) {
-        write(p, u.asm.as_bytes())?;
-    }
-    let errors: Vec<String> = results.iter().filter_map(|r| r.as_ref().err().cloned()).collect();
-    if !errors.is_empty() {
-        return Err(errors.join("\n"));
-    }
-    let mut compiled = results.into_iter().flatten();
-
-    // Objects in command line order, each with the unit it came from.
-    let (mut objs, mut from) = (vec![], vec![]);
-    let mut next_unit = 0;
-    for f in &o.files {
-        let read = || std::fs::read(f).map_err(|e| format!("{f}: {e}"));
-        if f.ends_with(".c") {
-            objs.push(compiled.next().unwrap());
-            from.push(Some(next_unit));
-            next_unit += 1;
-        } else if f.ends_with(".s") {
-            objs.push(asm::assemble(f, &String::from_utf8_lossy(&read()?))?);
-            from.push(None);
-        } else {
-            objs.push(elf::read_obj(f, &read()?).map_err(|e| format!("{f}: {e}"))?);
-            from.push(None);
-        }
-    }
-    match o.stop {
-        Some('S') => units.iter().try_for_each(|u| write(&output(&u.src, "s"), u.asm.as_bytes())),
-        Some(_) => o.files.iter().zip(&objs).filter(|(f, _)| !f.ends_with(".o")).try_for_each(|(f, obj)| write(&output(f, "o"), &elf::write_obj(obj))),
-        None => {
-            let exe = link_with_retries(o, units, objs, &from)?;
-            write_exe(&o.output.clone().unwrap_or("a.out".into()), &exe)
-        }
+impl Unit {
+    fn asm(&self, jobs: &[Job]) -> String {
+        let functions: String = jobs[self.jobs.clone()].iter().map(|j| j.asm.as_str()).collect();
+        format!("{}{functions}\n    .section .note.GNU-stack,\"\",@progbits\n", self.data)
     }
 }
 
-fn link_with_retries(o: &Opts, units: &mut [Unit], mut objs: Vec<elf::Obj>, from: &[Option<usize>]) -> Res<Vec<u8>> {
+fn file_name(f: &str, ext: &str) -> PathBuf {
+    Path::new(Path::new(f).file_name().unwrap_or_default()).with_extension(ext)
+}
+
+fn build(o: &Opts, units: &mut Vec<Unit>, jobs: &mut Vec<Job>) -> Res<()> {
+    // Everything that can go wrong for free goes first.
+    for f in o.files.iter().filter(|f| f.ends_with(".c")) {
+        let pp = pp::preprocess(Path::new(f), &o.dirs, &o.defs)?;
+        pp.warnings.iter().for_each(|w| eprintln!("{w}"));
+        if o.stop == Some('E') {
+            match &o.output {
+                Some(p) => write(p, pp.text.as_bytes())?,
+                None => print!("{}", pp.text),
+            }
+            continue;
+        }
+        let module = cc::compile(pp.tokens)?;
+        module.warnings.iter().for_each(|w| eprintln!("{w}"));
+        let first = jobs.len();
+        for task in module.funcs {
+            if o.prompts {
+                println!("===== {f}: {} =====\n{}", task.name, task.prompt);
+                continue;
+            }
+            let chat = llm::Chat {
+                model: o.model.clone(),
+                effort: o.effort.clone(),
+                key: llm::api_key()?,
+                file: format!("{f}:{}", task.name),
+                messages: vec![],
+                thoughts: vec![],
+                usage: Default::default(),
+            };
+            jobs.push(Job::new(f, task, chat, o.verbose));
+        }
+        units.push(Unit { file: f.clone(), data: module.data, jobs: first..jobs.len() });
+    }
+    if o.stop == Some('E') || o.prompts {
+        return Ok(());
+    }
+
+    job::each(jobs, |j| j.start(o.cache))?;
+    let output = |f: &str, ext: &str| o.output.clone().unwrap_or_else(|| file_name(f, ext));
+    if o.stop == Some('S') {
+        for u in units.iter() {
+            write(&output(&u.file, "s"), u.asm(jobs).as_bytes())?;
+        }
+    } else if o.stop == Some('c') {
+        for (f, obj) in o.files.iter().zip(objects(o, units, jobs)?).filter(|(f, _)| !f.ends_with(".o")) {
+            write(&output(f, "o"), &elf::write_obj(&obj))?;
+        }
+    } else {
+        let exe = link_and_test(o, units, jobs)?;
+        write_exe(&o.output.clone().unwrap_or("a.out".into()), &exe)?;
+    }
+    if o.cache {
+        jobs.iter().for_each(|j| j.remember());
+    }
+    Ok(())
+}
+
+/// Objects for all input files, in command line order.
+fn objects(o: &Opts, units: &[Unit], jobs: &[Job]) -> Res<Vec<elf::Obj>> {
+    let one = |f: &String| {
+        let read = || std::fs::read(f).map_err(|e| format!("{f}: {e}"));
+        if f.ends_with(".c") {
+            let u = units.iter().find(|u| u.file == *f).unwrap();
+            asm::assemble(&file_name(f, "s").to_string_lossy(), &u.asm(jobs)).map_err(|e| format!("internal error: {e}"))
+        } else if f.ends_with(".s") {
+            asm::assemble(f, &String::from_utf8_lossy(&read()?))
+        } else {
+            elf::read_obj(f, &read()?).map_err(|e| format!("{f}: {e}"))
+        }
+    };
+    o.files.iter().map(one).collect()
+}
+
+fn link_and_test(o: &Opts, units: &[Unit], jobs: &mut [Job]) -> Res<Vec<u8>> {
     let mut libs = o.libs.iter().filter(|l| *l != "c").map(|l| link::load_lib(l)).collect::<Res<Vec<_>>>()?;
     libs.push(link::load_lib("c")?);
+    let mut round = 0;
     loop {
-        let (message, blamed): (String, Vec<usize>) = match link::link(&objs, &libs) {
-            Ok(exe) => return Ok(exe),
-            Err(LinkError::Other(e)) => return Err(e),
-            Err(LinkError::Duplicate { name, first, second }) => {
-                (format!("multiple definition of `{name}' in {} and {}", objs[first].name, objs[second].name), vec![first, second])
-            }
-            Err(LinkError::Undefined(list)) => {
-                let show = |(obj, name): &(Option<usize>, String)| match obj {
-                    Some(i) => format!("{}: undefined reference to `{name}'", objs[*i].name),
-                    None => format!("undefined reference to `{name}'"),
-                };
-                let message = list.iter().map(show).collect::<Vec<_>>().join("\n");
-                if let Ok(m) = link::load_lib("m") {
-                    if !o.libs.iter().any(|l| l == "m") && list.iter().all(|(_, n)| m.has(n)) {
-                        return Err(format!("{message}\n(these are in the math library: add -lm)"));
-                    }
-                }
-                // Blame the file that uses the name, and any whose source mentions it.
-                let mentions = |i: usize, n: &str| from[i].is_some_and(|u| units[u].chat.messages[1]["content"].as_str().is_some_and(|s| s.contains(n)));
-                let blamed = (0..objs.len()).filter(|&i| list.iter().any(|(obj, n)| *obj == Some(i) || mentions(i, n))).collect();
-                (message, blamed)
-            }
-        };
-        let blamed: Vec<usize> = blamed.into_iter().filter(|&i| from[i].is_some()).collect();
-        if blamed.is_empty() {
-            return Err(message);
+        let objs = objects(o, units, jobs)?;
+        let exe = link::link(&objs, &libs).map_err(|e| e.message(&objs))?;
+        let Some(report) = o.test.as_ref().map(|t| sandbox::test(t, &exe)).transpose()?.flatten() else { return Ok(exe) };
+        // Whatever is cached for these functions is under suspicion now.
+        if o.cache {
+            jobs.iter().for_each(|j| j.forget());
         }
-        for i in blamed {
-            let u = &mut units[from[i].unwrap()];
-            u.complain(
-                "The linker",
-                &format!("{message}\nIf the C source itself is at fault, for example because it never defines a function it calls, answer with an `error:` line instead."),
-            )?;
-            objs[i] = u.compile()?;
+        let before: Vec<String> = jobs.iter().map(|j| j.asm.clone()).collect();
+        if jobs.is_empty() || round == TEST_ROUNDS {
+            return Err(format!("the test still fails after {round} rounds of corrections:\n{report}"));
+        }
+        round += 1;
+        job::each(jobs, |j| j.reconsider(&report))?;
+        if jobs.iter().zip(&before).all(|(j, b)| j.asm == *b) {
+            let blame: String = jobs.iter().filter_map(|j| Some(format!("\nfunction `{}': the model blames the C source: {}", j.task.name, j.blames_source.as_ref()?))).collect();
+            return Err(format!("the test fails, but the model stands by every function:\n{report}{blame}"));
         }
     }
 }
@@ -290,20 +256,33 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let mut units = vec![];
-    let result = build(&o, &mut units);
+    let start = std::time::Instant::now();
+    let (mut units, mut jobs) = (vec![], vec![]);
+    let result = build(&o, &mut units, &mut jobs);
+    if o.chat {
+        jobs.iter().for_each(|j| eprintln!("===== {}: {} =====\n{}", j.file, j.task.name, j.chat.transcript()));
+    }
     if let Err(e) = &result {
         eprintln!("vcc: error: {e}");
     }
     let mut sum = llm::Usage::default();
-    for u in units.iter().filter(|u| u.chat.usage.calls > 0) {
-        let x = u.chat.usage;
-        eprintln!("vcc: {}: {} model call{}, {} tokens in, {} out, {:.1}s, ${:.5}", u.src, x.calls, if x.calls == 1 { "" } else { "s" }, x.tokens_in, x.tokens_out, x.seconds, x.cost);
+    for u in &units {
+        let mine = &jobs[u.jobs.clone()];
+        let mut x = llm::Usage::default();
+        mine.iter().for_each(|j| x += j.chat.usage);
+        if !mine.is_empty() {
+            let plural = |n: usize| if n == 1 { "" } else { "s" };
+            let cached = if o.cache { format!(" ({} cached)", mine.iter().filter(|j| j.cached).count()) } else { String::new() };
+            eprintln!(
+                "vcc: {}: {} function{}{cached}, {} model call{}, {} tokens in, {} out, ${:.5}",
+                u.file, mine.len(), plural(mine.len()), x.calls, plural(x.calls as usize), x.tokens_in, x.tokens_out, x.cost
+            );
+        }
         sum += x;
     }
     if sum.calls > 0 {
         let t = llm::total();
-        eprintln!("vcc: this build ${:.5}, all builds so far ${:.5} ({} calls)", sum.cost, t.cost, t.calls);
+        eprintln!("vcc: this build {:.1}s and ${:.5}, all builds so far ${:.5} ({} calls)", start.elapsed().as_secs_f64(), sum.cost, t.cost, t.calls);
     }
     if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

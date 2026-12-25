@@ -44,6 +44,26 @@ impl From<String> for LinkError {
     }
 }
 
+impl LinkError {
+    pub fn message(&self, objs: &[Obj]) -> String {
+        match self {
+            LinkError::Other(e) => e.clone(),
+            LinkError::Duplicate { name, first, second } => format!("multiple definition of `{name}' in {} and {}", objs[*first].name, objs[*second].name),
+            LinkError::Undefined(list) => {
+                let show = |(obj, name): &(Option<usize>, String)| match obj {
+                    Some(i) => format!("{}: undefined reference to `{name}'", objs[*i].name),
+                    None => format!("undefined reference to `{name}'"),
+                };
+                let hint = match load_lib("m") {
+                    Ok(m) if list.iter().all(|(_, n)| m.syms.contains_key(n)) => "\n(this is in the math library: add -lm)",
+                    _ => "",
+                };
+                list.iter().map(show).collect::<Vec<_>>().join("\n") + hint
+            }
+        }
+    }
+}
+
 struct LibSym {
     value: u64,
     size: u64,
@@ -55,12 +75,6 @@ pub struct Lib {
     soname: String,
     syms: HashMap<String, LibSym>,
     by_value: HashMap<u64, Vec<String>>,
-}
-
-impl Lib {
-    pub fn has(&self, name: &str) -> bool {
-        self.syms.contains_key(name)
-    }
 }
 
 /// Load `lib<name>.so`, stepping over the linker scripts some distributions put there.

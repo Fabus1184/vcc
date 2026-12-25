@@ -1,0 +1,153 @@
+//! The type checker and data layout, without the model.
+use std::path::PathBuf;
+use std::process::Command;
+
+const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/frontend");
+
+fn dir(test: &str) -> PathBuf {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("frontend").join(test);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn run(dir: &PathBuf, cmd: &str, args: &[&str]) -> (bool, String, String) {
+    let o = Command::new(cmd).args(args).current_dir(dir).output().unwrap();
+    (o.status.success(), String::from_utf8_lossy(&o.stdout).into(), String::from_utf8_lossy(&o.stderr).into())
+}
+
+fn ok(dir: &PathBuf, cmd: &str, args: &[&str]) -> String {
+    let (ok, out, err) = run(dir, cmd, args);
+    assert!(ok, "{cmd} {args:?}\n{err}");
+    out
+}
+
+const VCC: &str = env!("CARGO_BIN_EXE_vcc");
+
+/// Global data must come out exactly as gcc lays it out.
+#[test]
+fn data_like_gcc() {
+    let d = dir("data");
+    let (data, check) = (format!("{DIR}/data.c"), format!("{DIR}/check.c"));
+    ok(&d, "gcc", &["-w", "-c", &check, "-o", "check.o"]);
+    ok(&d, "gcc", &["-w", "-c", &data, "-o", "gcc.o"]);
+    ok(&d, VCC, &["-c", &data, "-o", "vcc.o"]);
+    ok(&d, "gcc", &["check.o", "gcc.o", "-lm", "-o", "gcc.exe"]);
+    ok(&d, VCC, &["check.o", "vcc.o", "-lm", "-o", "vcc.exe"]);
+    let (want, got) = (ok(&d, "./gcc.exe", &[]), ok(&d, "./vcc.exe", &[]));
+    for (g, w) in got.lines().zip(want.lines()) {
+        assert_eq!(g, w, "(left: vcc, right: gcc)");
+    }
+}
+
+/// `body` goes into a function after some declarations.
+fn prompt(d: &PathBuf, body: &str) -> (bool, String, String) {
+    let src = format!("#include <stdio.h>\n#include <stdlib.h>\nstruct s {{ int a; struct s *next; }}; struct t; const int fixed = 1; int arr[3]; void nothing(void);\nint f(int n, char *p, struct s s, struct s *q, struct t *o) {{\n{body}\nreturn 0; }}\n");
+    std::fs::write(d.join("t.c"), src).unwrap();
+    run(d, VCC, &["--prompts", "t.c"])
+}
+
+#[test]
+fn rejects_bad_c() {
+    let d = dir("errors");
+    for (body, want) in [
+        ("x = 1;", "`x' is not declared"),
+        ("foo(1);", "function `foo' is not declared"),
+        ("int y = 1", "expected `;' before `return'"),
+        ("n = ;", "expected an expression"),
+        ("q->b = 1;", "no member `b'"),
+        ("n->a = 1;", "not a pointer"),
+        ("n.a = 1;", "has no members"),
+        ("n = s;", "cannot convert `struct s' to `int'"),
+        ("s = n;", "cannot convert `int' to `struct s'"),
+        ("p = n;", "cannot convert `int' to `char *'"),
+        ("fixed = 2;", "const"),
+        ("n + 1 = 2;", "cannot be assigned"),
+        ("arr = 0;", "cannot be assigned"),
+        ("&5;", "address"),
+        ("s + 1;", "cannot combine"),
+        ("p * 2;", "cannot combine"),
+        ("n % 1.5;", "cannot combine"),
+        ("abs();", "too few arguments"),
+        ("abs(1, 2);", "too many arguments"),
+        ("n(1);", "not a function"),
+        ("break;", "outside of a loop"),
+        ("goto nowhere;", "no label `nowhere'"),
+        ("int n2; int n2;", "declared twice"),
+        ("struct t v;", "incomplete"),
+        ("o->x;", "incomplete"),
+        ("*(void *)p;", "void pointer"),
+        ("int v[n];", "variable-length"),
+        ("long double v = 1;", "long double"),
+        ("int v[2] = { 1, 2, 3 };", "too many initialisers"),
+        ("struct s v = { .z = 1 };", "no member `z'"),
+        ("if (s) n = 1;", "condition"),
+        ("n = nothing();", "cannot convert `void'"),
+        ("static int v = n;", "not a constant"),
+        ("case 1: ;", "outside of a switch"),
+        ("asm(\"nop\");", "inline assembly"),
+        ("int v __attribute__((aligned(16)));", "`aligned' is not supported"),
+        ("_Static_assert(sizeof(int) == 8, \"no\");", "static assertion failed"),
+    ] {
+        let (ok, _, err) = prompt(&d, body);
+        assert!(!ok && err.contains(want), "{body}\nwanted: {want}\ngot: {err}");
+        assert!(err.contains("t.c:"), "no position: {err}");
+    }
+}
+
+/// Valid code that is easy to get wrong.
+#[test]
+fn accepts_good_c() {
+    let d = dir("good");
+    for body in [
+        "p = 0; p = malloc(5); void *v = p; int *i = v; i += n; i[-1] = *i++; return i - (int *)v;",
+        "for (int i = 0, *j = &i; i < 3; i++, ++*j) { if (i) continue; else break; }",
+        "switch (n) { case 1: case 2: n = 3; break; default: { int k = 'a'; n = k; } }",
+        "do n--; while (n > 0); again: if (n++ < 5) goto again;",
+        "int (*fp)(const char *) = puts; fp(\"x\"); (*fp)(\"y\"); (**fp)(p);",
+        "struct s v = { 1, &s }, w = v, *l = n ? q : NULL; w = *l; v = (struct s){ .a = 2 }; q->next->next->a += v.a;",
+        "typedef int num; num a = 1; { typedef char num; num b = 2; a = b; } a = sizeof(num[4]);",
+        "int g[2][3] = { { 1 }, { 2, 3 } }; int (*row)[3] = g; n = row[1][2] + (*row)[0] + *g[1];",
+        "char buf[] = \"abc\", *w[] = { \"a\", buf }; n = sizeof buf + (int)sizeof w / 8;",
+        "unsigned x = 5; x <<= 2; x ^= ~0u; n = x > 3 && !x || (x & 1) == 0 ? -1 : +1; double z = n / 2.0; z += 1; n = z;",
+        "extern int elsewhere; int abs(int); static int calls = 3; n = abs(elsewhere) + calls++;",
+        "enum { A, B } e = B; n = e == A ? A : (e, B); const char *c = __func__; c++;",
+        "FILE *out = stderr; fprintf(out, \"%d\" \"\\n\", n); if (feof(stdin)) exit(EXIT_FAILURE); return (n);",
+        "n = ({ int t = n; t * 2; }); struct { int a : 3; unsigned b : 2; } bf = { 1, 2 }; bf.a = bf.b;",
+        "struct s; struct s { char c; } inner = { 'c' }; n = inner.c; long long ll = 1ull << 40; n = ll >> 38;",
+    ] {
+        let (ok, _, err) = prompt(&d, body);
+        assert!(ok && !err.contains("warning"), "{body}\n{err}");
+    }
+}
+
+#[test]
+fn prompts_hold_the_facts() {
+    let d = dir("facts");
+    std::fs::write(
+        d.join("t.c"),
+        "#include <sys/stat.h>\n#include <stdio.h>\nstatic int unused(void) { return 1; }\nstatic inline int helper(float f) { static int count; return count += f * 2.5; }\nstruct two { double d; int i; };\nstruct two pass(struct two t, double x, long y) { return t; }\nint main(void) { struct stat st; stat(\"/\", &st); printf(\"%ld\\n\", (long)st.st_size); return helper(1); }\n",
+    )
+    .unwrap();
+    let p = ok(&d, VCC, &["--prompts", "t.c"]);
+    assert!(!p.contains("unused") && !p.contains("#include"), "{p}");
+    for want in [
+        "struct stat: 144 bytes, align 8",
+        "offset 48: long st_size",
+        ".Lstr1: \"%ld\\n\"  (5 bytes)",
+        ".Lflt0: 2.5  (double)",
+        "(called `count' in the source)",
+        "f: in %xmm0",
+        "t: in %xmm0 and %rdi",
+        "movsd %xmm0, -16(%rbp)\n    movq %rdi, -8(%rbp)\n    movsd %xmm1, -24(%rbp)\n    movq %rsi, -32(%rbp)",
+        "x: in %xmm1",
+        "y: in %rsi",
+        "returns bytes 0 to 7 in %xmm0, bytes 8 to 15 in %rax",
+        "int printf(const char *",
+        "-16(%rbp): t, 16 bytes\n    -16(%rbp): t.d\n    -8(%rbp): t.i",
+        "-24(%rbp): x, 8 bytes",
+        "-144(%rbp): st, 144 bytes",
+        "    -96(%rbp): st.st_size",
+    ] {
+        assert!(p.contains(want), "missing {want}\n{p}");
+    }
+}

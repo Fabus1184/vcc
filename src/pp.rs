@@ -1,5 +1,4 @@
-//! The preprocessor. Expands user code fully, reads system headers for their
-//! macros only, and leaves `#include <...>` lines in place of their contents.
+//! The preprocessor: C source in, one flat list of tokens out.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -7,13 +6,26 @@ use std::rc::Rc;
 type Res<T> = Result<T, String>;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Kind {
+pub enum Kind {
     Ident,
     Num,
     Str,
     Char,
     Punct,
     Newline,
+}
+
+/// A finished token, with where it came from.
+#[derive(Clone, Debug)]
+pub struct CTok {
+    pub kind: Kind,
+    pub text: Rc<str>,
+    /// Needs a space before it.
+    pub space: bool,
+    pub line: u32,
+    pub col: u32,
+    pub file: Rc<str>,
+    pub system: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -23,13 +35,14 @@ struct Tok {
     /// Whitespace before the token.
     ws: bool,
     line: u32,
+    col: u32,
     /// Macros this token came out of, which must not expand again.
     hide: Rc<Vec<Rc<str>>>,
 }
 
 impl Tok {
     fn new(kind: Kind, text: &str, ws: bool, line: u32) -> Tok {
-        Tok { kind, text: text.into(), ws, line, hide: Rc::default() }
+        Tok { kind, text: text.into(), ws, line, col: 0, hide: Rc::default() }
     }
     fn is(&self, s: &str) -> bool {
         &*self.text == s && matches!(self.kind, Kind::Punct | Kind::Ident)
@@ -59,6 +72,7 @@ fn lex(src: &str, first_line: u32) -> Vec<Tok> {
         }
     }
     let (mut out, mut i, mut ws) = (vec![], 0, false);
+    let mut line_start = 0;
     let at = |i: usize| c.get(i).copied().unwrap_or('\0');
     let word = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$';
     while i < c.len() {
@@ -67,6 +81,7 @@ fn lex(src: &str, first_line: u32) -> Vec<Tok> {
             out.push(Tok::new(Kind::Newline, "\n", ws, line));
             ws = false;
             i += 1;
+            line_start = i;
             continue;
         }
         if ch.is_whitespace() {
@@ -121,7 +136,9 @@ fn lex(src: &str, first_line: u32) -> Vec<Tok> {
             i += p.map_or(1, |p| p.len());
             Kind::Punct
         };
-        out.push(Tok::new(kind, &c[start..i].iter().collect::<String>(), ws, line));
+        // Tabs count as four columns.
+        let col = c[line_start.min(start)..start].iter().map(|&c| if c == '\t' { 4 } else { 1 }).sum();
+        out.push(Tok { col, ..Tok::new(kind, &c[start..i].iter().collect::<String>(), ws, line) });
         ws = false;
     }
     if out.last().is_some_and(|t| t.kind != Kind::Newline) {
@@ -140,6 +157,7 @@ struct Macro {
 struct File {
     path: PathBuf,
     system: bool,
+    name: Rc<str>,
     /// Where in the search path it was found, for #include_next.
     dir: Option<usize>,
     toks: Vec<Tok>,
@@ -163,6 +181,7 @@ pub struct Pp {
     depth: usize,
     counter: u32,
     out: String,
+    toks: Vec<CTok>,
     /// Any warnings, for the driver to print.
     pub warnings: Vec<String>,
 }
@@ -226,12 +245,19 @@ const PREDEFINED: &str = "
 #define __extension__
 ";
 
+pub struct Output {
+    pub tokens: Vec<CTok>,
+    /// The same as text, for -E.
+    pub text: String,
+    pub warnings: Vec<String>,
+}
+
 /// Preprocess a C file. `defs` holds -D and -U options in order, as "Dname=value" or "Uname".
-pub fn preprocess(path: &Path, dirs: &[PathBuf], defs: &[String], keep_system: bool) -> Res<(String, Vec<String>)> {
+pub fn preprocess(path: &Path, dirs: &[PathBuf], defs: &[String]) -> Res<Output> {
     let text = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut search: Vec<(PathBuf, bool)> = dirs.iter().map(|d| (d.clone(), false)).collect();
     search.extend([OWN_DIR, "/usr/local/include", "/usr/include"].map(|d| (PathBuf::from(d), true)));
-    let file = |path: &Path, text: &str| File { path: path.into(), system: false, dir: None, toks: lex(text, 1), pos: 0 };
+    let file = |path: &Path, text: &str| File { path: path.into(), system: false, name: path.display().to_string().into(), dir: None, toks: lex(text, 1), pos: 0 };
     let mut pp = Pp {
         macros: HashMap::new(),
         dirs: search,
@@ -241,20 +267,21 @@ pub fn preprocess(path: &Path, dirs: &[PathBuf], defs: &[String], keep_system: b
         depth: 0,
         counter: 0,
         out: String::new(),
+        toks: vec![],
         warnings: vec![],
     };
-    pp.run(keep_system)?;
+    pp.run()?;
     let mut cmdline = String::new();
     for d in defs {
         let (name, value) = d[1..].split_once('=').unwrap_or((&d[1..], "1"));
         cmdline += &if d.starts_with('D') { format!("#define {name} {value}\n") } else { format!("#undef {name}\n") };
     }
     pp.file = file(Path::new("<command line>"), &cmdline);
-    pp.run(keep_system)?;
+    pp.run()?;
     pp.out.clear();
     pp.file = file(path, &String::from_utf8_lossy(&text));
-    pp.run(keep_system)?;
-    Ok((pp.out, pp.warnings))
+    pp.run()?;
+    Ok(Output { tokens: pp.toks, text: pp.out, warnings: pp.warnings })
 }
 
 impl Pp {
@@ -271,17 +298,14 @@ impl Pp {
         Some(line)
     }
 
-    fn run(&mut self, keep_system: bool) -> Res<()> {
+    fn run(&mut self) -> Res<()> {
         let mut conds: Vec<Cond> = vec![];
         self.find_guard();
         while let Some(line) = self.next_line() {
             let live = conds.last().is_none_or(|c| c.live);
             if line.first().is_some_and(|t| t.is("#")) {
-                self.directive(&line, &mut conds, live, keep_system)?;
+                self.directive(&line, &mut conds, live)?;
             } else if live && !line.is_empty() {
-                if self.file.system && !keep_system {
-                    continue; // only the macros matter
-                }
                 let toks = self.expand(line.into(), true, false)?;
                 self.print(&toks);
             }
@@ -323,15 +347,18 @@ impl Pp {
     fn print(&mut self, toks: &[Tok]) {
         let mut prev: Option<&Tok> = None;
         for t in toks {
+            let mut space = false;
             if let Some(p) = prev {
                 let glued = || {
                     let l = lex(&format!("{}{}", p.text, t.text), 1);
                     l.len() != 3 || l[0].text != p.text
                 };
-                if t.ws || glued() {
+                space = t.ws || glued();
+                if space {
                     self.out.push(' ');
                 }
             }
+            self.toks.push(CTok { kind: t.kind, text: t.text.clone(), space, line: t.line, col: t.col, file: self.file.name.clone(), system: self.file.system });
             self.out.push_str(&t.text);
             prev = Some(t);
         }
@@ -340,7 +367,7 @@ impl Pp {
         }
     }
 
-    fn directive(&mut self, line: &[Tok], conds: &mut Vec<Cond>, live: bool, keep_system: bool) -> Res<()> {
+    fn directive(&mut self, line: &[Tok], conds: &mut Vec<Cond>, live: bool) -> Res<()> {
         let Some(name) = line.get(1) else { return Ok(()) };
         let (at, args) = (name.line, &line[2..]);
         let test = |pp: &Pp| match args.first() {
@@ -382,7 +409,7 @@ impl Pp {
                 Some(t) => drop(self.macros.remove(&t.text)),
                 None => return self.err(at, "macro name missing"),
             },
-            "include" | "include_next" => self.include(args, at, &*name.text == "include_next", keep_system)?,
+            "include" | "include_next" => self.include(args, at, &*name.text == "include_next")?,
             "error" => return self.err(at, format!("#error {}", join(args))),
             "warning" => {
                 if !self.file.system {
@@ -392,8 +419,6 @@ impl Pp {
             "pragma" => {
                 if args.first().is_some_and(|t| t.is("once")) {
                     self.once.insert(self.file.path.clone());
-                } else if !self.file.system {
-                    self.print(line);
                 }
             }
             "line" | "ident" => {}
@@ -405,6 +430,10 @@ impl Pp {
 
     fn define(&mut self, args: &[Tok], at: u32) -> Res<()> {
         let Some(name) = args.first().filter(|t| t.kind == Kind::Ident) else { return self.err(at, "macro name missing") };
+        // glibc removes attributes for compilers other than gcc; the parser wants to see them.
+        if self.file.system && name.is("__attribute__") {
+            return Ok(());
+        }
         let mut m = Macro { params: None, variadic: false, body: vec![] };
         let mut rest = &args[1..];
         if rest.first().is_some_and(|t| t.is("(") && !t.ws) {
@@ -434,7 +463,7 @@ impl Pp {
         Ok(())
     }
 
-    fn include(&mut self, args: &[Tok], at: u32, next: bool, keep_system: bool) -> Res<()> {
+    fn include(&mut self, args: &[Tok], at: u32, next: bool) -> Res<()> {
         let mut toks = args.to_vec();
         if toks.first().is_some_and(|t| t.kind == Kind::Ident) {
             toks = self.expand(toks.into(), false, false)?;
@@ -450,20 +479,16 @@ impl Pp {
         let Some((path, dir, system, text)) = self.find(&name, quoted, next) else {
             return self.err(at, format!("{name}: no such file"));
         };
-        let hint = system && !self.file.system;
-        if hint && !keep_system {
-            self.out += &format!("#include <{name}>\n");
-        }
         if self.once.contains(&path) || self.guards.get(&path).is_some_and(|g| self.macros.contains_key(g)) {
             return Ok(());
         }
         if self.depth > 100 {
             return self.err(at, "#include nested too deeply");
         }
-        let file = File { path, system, dir, toks: lex(&text, 1), pos: 0 };
+        let file = File { name: path.display().to_string().into(), path, system, dir, toks: lex(&text, 1), pos: 0 };
         let outer = std::mem::replace(&mut self.file, file);
         self.depth += 1;
-        let r = self.run(keep_system);
+        let r = self.run();
         self.depth -= 1;
         self.file = outer;
         r
@@ -517,7 +542,7 @@ impl Pp {
                 _ => None,
             };
             if let Some((k, s)) = builtin {
-                out.push(Tok::new(k, &s, t.ws, t.line));
+                out.push(Tok { col: t.col, ..Tok::new(k, &s, t.ws, t.line) });
                 continue;
             }
             let Some(m) = self.macros.get(&t.text).cloned() else {
@@ -553,6 +578,7 @@ impl Pp {
             }
             for mut b in body.into_iter().rev() {
                 b.line = t.line;
+                b.col = t.col;
                 if b.hide.is_empty() {
                     b.hide = hide.clone();
                 } else {
