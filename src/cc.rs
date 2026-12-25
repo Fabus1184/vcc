@@ -916,7 +916,7 @@ impl Parser {
         if let Some((l, at)) = body.gotos.iter().find(|(l, _)| !body.labels.contains(l)) {
             return self.err_at(*at, format!("no label `{l}' in this function"));
         }
-        let source = source(&self.t[start..self.i]);
+        let source = source(&self.t[start..self.i], start, &body.folded);
         self.funcs.push(Func2 { global: g, source, body });
         Ok(())
     }
@@ -1287,15 +1287,17 @@ impl Parser {
         Ok(())
     }
 
-    /// Remember the value of a constant expression, instead of those of its parts.
+    /// The model gets to see the value of a constant expression in its place.
     fn fold(&mut self, start: usize, e: &Ex) {
         let (Some(Val::I(v)), true) = (&e.v, e.ty.is_int()) else { return };
         let end = self.i;
-        // `5`, `-1` and `(N)` need no explanation.
-        if self.t[start..end].iter().filter(|t| !matches!(&*t.text, "(" | ")")).count() < 3 {
+        // `5`, `-1` and `(N)` are fine as they are.
+        let parts = self.t[start..end].iter().filter(|t| !matches!(&*t.text, "(" | ")")).count();
+        if parts < 3 && !self.t[start].text.starts_with("sizeof") {
             return;
         }
-        let value = if e.ty.is_signed() { v.to_string() } else { (*v as u64).to_string() };
+        let long = if e.ty.size() == Some(8) { "l" } else { "" };
+        let value = if e.ty.is_signed() { format!("{v}{long}") } else { format!("{}u{long}", *v as u64) };
         if let Some(b) = self.recording() {
             b.folded.retain(|f| f.0 < start || f.1 > end);
             b.folded.push((start, end, value));
@@ -1636,10 +1638,6 @@ impl Parser {
                     ("sizeof", None) => return self.err_at(at, format!("`{}' has no size", t.decl(""))),
                     _ => t.align(),
                 };
-                let text = one_line(&self.t[at..self.i]);
-                if let Some(b) = self.recording().filter(|b| !b.sizes.iter().any(|s| s.0 == text)) {
-                    b.sizes.push((text, n));
-                }
                 Ok(rvalue(long(false), Some(Val::I(n as i64))))
             }
             "__extension__" => {
@@ -2400,15 +2398,7 @@ impl Parser {
         section("Floating-point constants, already in memory at these labels:", lines);
         section("Types:", b.typedefs.values().map(|t| format!("  typedef {t};\n")).collect());
         section("Layouts:", b.records.iter().map(|r| r.describe()).collect());
-        section("Enum constants:", b.enums.iter().map(|(n, v)| format!("  {n} = {v}\n")).collect());
-        let mut folded = vec![];
-        for (from, to, value) in &b.folded {
-            let line = format!("  {} = {value}\n", one_line(&self.t[*from..*to]));
-            if !folded.contains(&line) {
-                folded.push(line);
-            }
-        }
-        section("Constant expressions:", folded);
+        section("Enum constants:", b.enums.iter().filter(|(n, _)| f.source.contains(n.as_str())).map(|(n, v)| format!("  {n} = {v}\n")).collect());
         section("Pointer arithmetic, bytes per step:", b.steps.iter().map(|(n, v)| format!("  {n} + 1: {v}\n")).collect());
         section("Sizes in bytes:", b.sizes.iter().map(|(n, v)| format!("  {n}: {v}\n")).collect());
         if !constants.is_empty() {
@@ -2520,22 +2510,35 @@ fn places(name: &str, t: &Ty, at: impl Fn(u64) -> String) -> Vec<String> {
 }
 
 /// Tokens as text, with the original lines and indentation.
-fn source(t: &[CTok]) -> String {
+/// Tokens as text, laid out as in the file. `first` is the number of the first token;
+/// constant expressions are replaced by their values.
+fn source(t: &[CTok], first: usize, folded: &[(usize, usize, String)]) -> String {
     let mut s = String::new();
     let mut line = 0;
-    for (i, t) in t.iter().enumerate() {
-        if i > 0 && t.line != line {
+    let mut i = 0;
+    while let Some(tok) = t.get(i) {
+        if i > 0 && tok.line != line {
             s.push('\n');
-            s += &" ".repeat(t.col as usize);
-        } else if i > 0 && t.space {
+            s += &" ".repeat(tok.col as usize);
+        } else if i > 0 && tok.space {
             s.push(' ');
         }
-        line = t.line;
-        s += &t.text;
+        line = tok.line;
+        if let Some((_, end, value)) = folded.iter().find(|f| f.0 == first + i) {
+            // Not `x--2` or `return32`.
+            if value.starts_with('-') && s.ends_with('-') || s.ends_with(|c: char| c.is_alphanumeric()) {
+                s.push(' ');
+            }
+            s += value;
+            i = end - first;
+            line = t[i - 1].line;
+        } else {
+            s += &tok.text;
+            i += 1;
+        }
     }
     s + "\n"
 }
-
 fn one_line(t: &[CTok]) -> String {
     t.iter().enumerate().map(|(i, t)| if i > 0 && (t.space || t.kind == Kind::Str) { format!(" {}", t.text) } else { t.text.to_string() }).collect()
 }
