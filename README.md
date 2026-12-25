@@ -1,6 +1,6 @@
 <div align="center">
 
-# vcc
+# vcc ✨
 
 **The vibe C compiler.** A real toolchain with a language model where the code generator should be.
 
