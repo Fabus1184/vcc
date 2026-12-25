@@ -232,13 +232,26 @@ fn frames_fit_the_abi() {
         let shown = vcc_on(source, &format!("abi-{name}-prompt"), &["--prompts"], &[]).dir;
         let out = Command::new(env!("CARGO_BIN_EXE_vcc")).args(["--prompts", "main.c"]).current_dir(&shown).output().unwrap();
         let prompt = String::from_utf8(out.stdout).unwrap();
-        // "  -8(%rbp): p, 8 bytes"
+        // "  -8(%rbp): void *p", "  -24(%rbp): char v[24]" or "  -8(%rbp): something, 8 bytes"
         let slots: Vec<(String, String, u32)> = prompt
             .lines()
             .filter_map(|l| {
                 let (at, rest) = l.strip_prefix("  ")?.split_once(": ")?;
-                let (n, size) = rest.strip_suffix(" bytes")?.split_once(", ")?;
-                at.ends_with("(%rbp)").then(|| (n.to_string(), at.to_string(), size.parse().unwrap()))
+                if !at.ends_with("(%rbp)") {
+                    return None;
+                }
+                if let Some((n, size)) = rest.strip_suffix(" bytes").and_then(|r| r.split_once(", ")) {
+                    return Some((n.to_string(), at.to_string(), size.parse().unwrap()));
+                }
+                let (t, n) = rest.rsplit_once(' ')?;
+                let size = match (t.rsplit(' ').next().unwrap(), n.split_once('[')) {
+                    (_, Some((_, n))) => n.trim_end_matches(']').parse().unwrap(),
+                    ("char" | "_Bool", _) => 1,
+                    ("short", _) => 2,
+                    ("int" | "float", _) => 4,
+                    _ => 8,
+                };
+                Some((n.split('[').next().unwrap().to_string(), at.to_string(), size))
             })
             .collect();
         let slot = |n: &str| slots.iter().find(|s| s.0 == n).unwrap_or_else(|| panic!("no {n} in\n{prompt}")).1.clone();

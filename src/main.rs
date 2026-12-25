@@ -7,6 +7,7 @@ mod insn;
 mod job;
 mod link;
 mod llm;
+mod low;
 mod pp;
 mod sandbox;
 mod types;
@@ -30,6 +31,7 @@ const HELP: &str = "usage: vcc [options] file...
                 if it fails, its output goes back to the model
   -v            show the errors that are sent back to the model
   --prompts     show what the model would be asked, without asking it
+  --low         show the low-level C it gets to read
   --cache       reuse functions accepted in earlier --cache builds, and keep new ones
   --chat        show the exact conversation with the model
   --model ID    OpenRouter model (or $VCC_MODEL)
@@ -54,6 +56,7 @@ struct Opts {
     chat: bool,
     json: bool,
     prompts: bool,
+    low: bool,
     cache: bool,
     test: Option<String>,
     model: String,
@@ -77,6 +80,7 @@ fn parse_args() -> Res<Option<Opts>> {
             "-v" => o.verbose = true,
             "--chat" => o.chat = true,
             "--prompts" => o.prompts = true,
+            "--low" => o.low = true,
             "--cache" => o.cache = true,
             "--test" => o.test = Some(value("")?),
             "--model" => o.model = value("")?,
@@ -119,8 +123,8 @@ fn parse_args() -> Res<Option<Opts>> {
     if o.stop.is_some() && o.test.is_some() {
         return Err("--test needs a finished program, so it does not go with -E, -S or -c".into());
     }
-    if o.json && (o.stop == Some('E') || o.prompts) {
-        return Err("--json does not go with -E or --prompts".into());
+    if o.json && (o.stop == Some('E') || o.prompts || o.low) {
+        return Err("--json does not go with -E, --low or --prompts".into());
     }
     Ok(Some(o))
 }
@@ -170,6 +174,10 @@ fn build(o: &Opts, units: &mut Vec<Unit>, jobs: &mut Vec<Job>) -> Res<()> {
             continue;
         }
         let module = cc::compile(pp.tokens)?;
+        if o.low {
+            print!("{}", module.low);
+            continue;
+        }
         module.warnings.iter().for_each(|w| ui::warn(w));
         let first = jobs.len();
         for mut task in module.funcs {
@@ -191,7 +199,7 @@ fn build(o: &Opts, units: &mut Vec<Unit>, jobs: &mut Vec<Job>) -> Res<()> {
         }
         units.push(Unit { file: f.clone(), data: module.data, jobs: first..jobs.len() });
     }
-    if o.stop == Some('E') || o.prompts {
+    if o.stop == Some('E') || o.prompts || o.low {
         return Ok(());
     }
 

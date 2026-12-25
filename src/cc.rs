@@ -1,6 +1,7 @@
 //! The front end: parses and type-checks C, lays out all data, and turns every
 //! function into a self-contained task for the model. Function bodies stay C.
 use crate::pp::{CTok, Kind};
+use crate::low::{self, Addr, Low, Text};
 use crate::types::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -14,6 +15,8 @@ pub struct Module {
     pub data: String,
     pub funcs: Vec<Task>,
     pub warnings: Vec<String>,
+    /// The whole file as low-level C, for people and other compilers.
+    pub low: String,
 }
 
 /// One function to compile.
@@ -31,13 +34,15 @@ pub struct Task {
     pub symbols: BTreeSet<String>,
 }
 
+
 #[derive(Clone)]
 enum Entity {
     Typedef(Ty),
     Enum(i64),
     /// Index into `globals`.
     Global(usize),
-    Local(Ty),
+    /// With its name in the low-level C, where every name is used once per function.
+    Local(Ty, Rc<str>),
 }
 
 #[derive(Default)]
@@ -77,9 +82,17 @@ struct Ex {
     ty: Ty,
     lval: bool,
     bits: Option<u32>,
+    /// First bit of a bit-field.
+    shift: u32,
     v: Option<Val>,
     /// Address of an lvalue with static storage; no symbol means an absolute address.
     at: Option<(Option<String>, i64)>,
+    /// As low-level C: the value, or the place of an lvalue or struct.
+    low: Low,
+    /// The same if nobody needs the value.
+    effect: Option<String>,
+    /// A call that returns a struct in registers, without a place for it.
+    call: Option<String>,
 }
 
 /// Everything a function body refers to.
@@ -89,21 +102,22 @@ struct Body {
     /// Source spelling, bytes, element size.
     strings: Vec<(String, Vec<u8>, u64)>,
     floats: Vec<(String, Vec<u8>)>,
-    records: Vec<Rc<Record>>,
-    typedefs: BTreeMap<String, String>,
-    enums: BTreeMap<String, i64>,
+    /// Structs that travel by value.
+    records: Vec<Ty>,
     globals: BTreeMap<String, usize>,
-    sizes: Vec<(String, u64)>,
-    /// Constant expressions: first token, end, value.
-    folded: Vec<(usize, usize, String)>,
-    /// How far pointer arithmetic moves, by type.
-    steps: BTreeMap<String, u64>,
     labels: HashSet<Rc<str>>,
     gotos: Vec<(Rc<str>, usize)>,
     /// What needs space in the stack frame, and the token that declares it.
     locals: Vec<(usize, String, Ty, u64)>,
-    /// Sizes of the structs that calls return.
-    results: Vec<u64>,
+    /// Their names, and all names taken.
+    names: HashMap<usize, Rc<str>>,
+    taken: HashSet<String>,
+    /// The low-level C so far.
+    text: String,
+    depth: usize,
+    /// Goes in front of the next line.
+    prefix: String,
+    varargs: bool,
     /// Room for the arguments of any one call that travel on the stack.
     outgoing: u64,
     loops: u32,
@@ -112,7 +126,8 @@ struct Body {
 
 struct Func2 {
     global: usize,
-    source: String,
+    /// The parameters with their low-level names.
+    sig: Func,
     body: Body,
 }
 
@@ -139,6 +154,17 @@ struct Parser {
     anon: usize,
     va_list: Ty,
     warnings: Vec<String>,
+    /// Where the value being initialised goes, the code for it (and whether it only stores 0),
+    /// the bytes that covers, and whether the rest must be cleared.
+    init: Init,
+}
+
+#[derive(Default)]
+struct Init {
+    to: Option<Addr>,
+    code: Vec<(String, bool)>,
+    bytes: u64,
+    clear: bool,
 }
 
 const KEYWORDS: &str = " auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while _Alignas _Alignof _Atomic _Bool _Complex _Generic _Noreturn _Static_assert _Thread_local __inline __inline__ __restrict __restrict__ __const __const__ __volatile__ __volatile __signed__ __signed __attribute__ __attribute __asm__ __asm asm __typeof__ __typeof typeof __alignof__ __extension__ __int128 ";
@@ -147,6 +173,10 @@ const TYPE_WORDS: &str = " auto char const double enum extern float inline int l
 fn listed(list: &str, w: &str) -> bool {
     list.contains(&format!(" {w} "))
 }
+
+/// Binary operators, weakest first.
+const LEVELS: [&[&str]; 10] =
+    [&["||"], &["&&"], &["|"], &["^"], &["&"], &["==", "!="], &["<", ">", "<=", ">="], &["<<", ">>"], &["+", "-"], &["*", "/", "%"]];
 
 fn wrap(v: i64, t: &Ty) -> i64 {
     match *t.k {
@@ -180,7 +210,52 @@ fn convert(v: Option<Val>, from: &Ty, to: &Ty) -> Option<Val> {
 }
 
 fn rvalue(ty: Ty, v: Option<Val>) -> Ex {
-    Ex { ty, lval: false, bits: None, v, at: None }
+    let low = match &v {
+        Some(Val::I(i)) if ty.pointee().is_some() => Low::Addr(Addr::new((format!("(void *){i}"), low::UNARY), &void())),
+        Some(Val::I(i)) => { let (s, p) = low::number(*i, &ty); Low::Text(s, p) }
+        _ => Low::Text(String::new(), low::POST),
+    };
+    Ex { ty, lval: false, bits: None, shift: 0, v, at: None, low, effect: None, call: None }
+}
+
+impl Ex {
+    /// Give it its text, unless it is a constant and has it already.
+    fn low(self, (s, p): Text) -> Ex {
+        if let Some(Val::I(_)) = self.v {
+            return self;
+        }
+        let low = match &*self.ty.k {
+            K::Ptr(t) => Low::Addr(Addr::new((s, p), t)),
+            K::Rec(_) => Low::Addr(Addr::new((s, p), &void())),
+            _ => Low::Text(s, p),
+        };
+        Ex { low, ..self }
+    }
+    fn addr(self, a: Addr) -> Ex {
+        Ex { low: Low::Addr(a), ..self }
+    }
+    fn place(&self) -> Addr {
+        match &self.low {
+            Low::Addr(a) => a.clone(),
+            Low::Text(s, p) => Addr::new((s.clone(), *p), &void()),
+        }
+    }
+    /// The text of a value; for structs that of their address.
+    fn text(&self) -> Text {
+        match (&self.low, &self.v) {
+            (Low::Addr(_), Some(Val::I(i))) => low::number(*i, &if *i as i32 as i64 == *i { int_(true) } else { long(true) }),
+            (Low::Addr(a), _) => a.pointer(),
+            (Low::Text(s, p), _) => (s.clone(), *p),
+        }
+    }
+    fn is_literal(&self) -> bool {
+        matches!(&self.low, Low::Text(s, _) if low::is_literal(s))
+    }
+}
+
+/// `*(struct s *)address`, the one way structs are still mentioned.
+fn whole(t: &Ty, a: &Text) -> String {
+    format!("*({} *){}", low::passed(t), low::paren(a, low::UNARY))
 }
 
 /// Characters of a literal without prefix and quotes, escapes resolved.
@@ -263,6 +338,7 @@ pub fn compile(tokens: Vec<CTok>) -> Res<Module> {
         anon: 0,
         va_list: ty(K::Array(ty(K::Rec(Rc::new(tag))), Some(1))),
         warnings: vec![],
+        init: Init::default(),
     };
     while p.i < p.t.len() {
         if !p.eat(";") {
@@ -396,35 +472,219 @@ impl Parser {
     fn recording(&mut self) -> Option<&mut Body> {
         if self.unevaluated > 0 { None } else { self.body.as_mut() }
     }
-    /// Remember a record whose layout the model needs, and those inside it.
-    fn note(&mut self, t: &Ty) {
-        match &*t.k {
-            K::Array(e, _) => self.note(e),
-            K::Rec(r) if r.body.borrow().is_some() => {
-                let Some(b) = self.body.as_mut() else { return };
-                if b.records.iter().any(|x| Rc::ptr_eq(x, r)) {
-                    return;
+    /// Remember a struct that is passed by value.
+    fn by_value(&mut self, t: &Ty) {
+        if let (Some(r), Some(b)) = (t.record(), self.recording()) {
+            if !b.records.iter().any(|x| Rc::ptr_eq(x.record().unwrap(), r)) {
+                b.records.push(t.clone());
+            }
+        }
+    }
+
+    // ----- low-level C
+
+    /// A line of the function.
+    fn emit(&mut self, line: &str) {
+        let b = self.body.as_mut().unwrap();
+        let prefix = std::mem::take(&mut b.prefix);
+        b.text += &format!("{}{prefix}{line}\n", "    ".repeat(b.depth));
+    }
+    /// What `f` emits, taken out of the function's text.
+    fn captured(&mut self, depth: usize, f: impl FnOnce(&mut Self) -> Res<()>) -> Res<String> {
+        let b = self.body.as_mut().unwrap();
+        let old = (std::mem::take(&mut b.text), std::mem::replace(&mut b.depth, depth), std::mem::take(&mut b.prefix));
+        let r = f(self);
+        let b = self.body.as_mut().unwrap();
+        let text = std::mem::replace(&mut b.text, old.0);
+        (b.depth, b.prefix) = (old.1, old.2);
+        r.map(|_| text)
+    }
+    /// A statement in braces that are open already; the caller closes them.
+    fn block(&mut self, f: impl FnOnce(&mut Self) -> Res<()>) -> Res<()> {
+        self.body.as_mut().unwrap().depth += 1;
+        self.scoped(f)?;
+        let b = self.body.as_mut().unwrap();
+        b.depth -= 1;
+        if b.text.ends_with(":\n") {
+            b.text.insert(b.text.len() - 1, ';');
+        }
+        Ok(())
+    }
+    fn emit_label(&mut self, label: &str) {
+        self.body.as_mut().unwrap().depth -= 1;
+        self.emit(label);
+        self.body.as_mut().unwrap().depth += 1;
+    }
+    fn effect(&mut self, e: &Ex) -> String {
+        if let Some(s) = &e.effect {
+            return s.clone();
+        }
+        self.value(e.clone()).text().0
+    }
+    fn emit_effect(&mut self, e: &Ex) {
+        let s = self.effect(e);
+        if !low::pure(&s) || s.contains("volatile") {
+            self.emit(&format!("{s};"));
+        }
+    }
+
+    /// The name of something local in the low-level C, by the token that declares it.
+    fn name(&mut self, at: usize, name: &str) -> Rc<str> {
+        let globals = &self.scopes[0].names;
+        let Some(b) = self.body.as_mut() else { return name.into() };
+        if let Some(n) = b.names.get(&at) {
+            return n.clone();
+        }
+        let free = |n: &String| !b.taken.contains(n) && !globals.contains_key(n.as_str());
+        let n = std::iter::once(name.to_string()).chain((2..).map(|i| format!("{name}_{i}"))).find(free).unwrap();
+        b.taken.insert(n.clone());
+        b.names.insert(at, n.as_str().into());
+        n.into()
+    }
+    /// A variable of our own.
+    fn temporary(&mut self, at: usize, name: &str, t: &Ty) -> Res<Rc<str>> {
+        // Not the number of any declaration: only a parenthesis or an operator is at `at`.
+        let n = self.name(at, name);
+        self.local(at, n.to_string(), t, 0)?;
+        Ok(n)
+    }
+
+    /// `e` as a value of type `t`, with a cast wherever the machine has to do something.
+    fn to(&mut self, e: &Ex, t: &Ty) -> Text {
+        let e = self.value(e.clone());
+        let text = e.text();
+        if !t.is_scalar() || !e.ty.is_scalar() {
+            return text;
+        }
+        let cast = |s: &Text| (format!("({}){}", low::scalar(&t.unqual()).unwrap(), low::paren(s, low::UNARY)), low::UNARY);
+        let (from, to) = (e.ty.size().unwrap_or(8), t.size().unwrap_or(8));
+        if matches!(*t.k, K::Bool) {
+            let truth = [0, 1, 5, 6].map(|l| low::BINARY + l).contains(&text.1) || text.0.starts_with('!');
+            return match e.v {
+                Some(Val::I(i)) => low::number((i != 0) as i64, t),
+                _ if truth || matches!(*e.ty.k, K::Bool) => text,
+                _ => low::binary("!=", 5, &text, &("0".into(), low::POST)),
+            };
+        }
+        if t.pointee().is_some() {
+            return match e.v {
+                _ if e.ty.pointee().is_some() => text,
+                Some(Val::I(_)) => text,
+                _ if from < 8 => (format!("(void *)(long){}", low::paren(&text, low::UNARY)), low::UNARY),
+                _ => (format!("(void *){}", low::paren(&text, low::UNARY)), low::UNARY),
+            };
+        }
+        if let Some(Val::F(f)) = convert(e.v.clone(), &e.ty, t).filter(|_| t.is_float()) {
+            // The constant is known, so nothing has to be converted when the program runs.
+            if matches!(e.v, Some(Val::I(_))) || e.is_literal() && from != to {
+                if f.is_finite() && to <= 8 {
+                    return self.float(f, to);
                 }
-                b.records.push(r.clone());
-                self.note_members(r);
-            }
-            _ => {}
-        }
-    }
-    /// Remember that a pointer to this type is calculated with.
-    fn note_step(&mut self, t: &Ty) {
-        self.note(t);
-        if let (Some(size @ 2..), Some(b)) = (t.size(), self.recording()) {
-            b.steps.insert(t.unqual().decl("*"), size);
-        }
-    }
-    fn note_members(&mut self, r: &Record) {
-        for f in &r.body.borrow().as_ref().unwrap().fields {
-            match &*f.ty.k {
-                K::Rec(inner) if f.name.is_none() => self.note_members(inner),
-                _ => self.note(&f.ty),
             }
         }
+        if t.is_int() && e.ty.is_int() {
+            if let Some(Val::I(v)) = e.v {
+                let same = wrap(v, t) == v && (from == to || from <= 4 && to <= 4) && e.ty.is_signed() == t.is_signed();
+                return if same { text } else { low::number(wrap(v, t), t) };
+            }
+            return if from == to || from < to && to <= 4 { text } else { cast(&text) };
+        }
+        if t.is_float() && e.ty.is_float() && from == to { text } else { cast(&text) }
+    }
+    /// A floating-point constant.
+    fn float(&mut self, f: f64, size: u64) -> Text {
+        let (name, bytes) = if size == 4 { (format!("{:?}f", f as f32), (f as f32).to_le_bytes().to_vec()) } else { (format!("{f:?}"), f.to_le_bytes().to_vec()) };
+        let p = if name.starts_with('-') { low::UNARY } else { low::POST };
+        self.known_float(&name, bytes);
+        (name, p)
+    }
+    fn known_float(&mut self, name: &str, bytes: Vec<u8>) {
+        if let Some(b) = self.recording().filter(|b| !b.floats.iter().any(|f| f.0 == name)) {
+            b.floats.push((name.to_string(), bytes));
+        }
+    }
+    /// A pointer that must point to exactly this.
+    fn pointer_to(&mut self, e: &Ex, t: &Ty) -> Text {
+        let text = e.text();
+        let want = low::scalar(t);
+        if matches!(e.v, Some(Val::I(_))) || matches!(&e.low, Low::Addr(a) if a.points_to() == want.as_deref()) {
+            return text;
+        }
+        (format!("({}){}", low::scalar(&ptr(t.clone())).unwrap(), low::paren(&text, low::UNARY)), low::UNARY)
+    }
+
+    /// The storage unit of a bit-field, its type while calculating, and that type's bits.
+    fn unit(e: &Ex, a: &Addr) -> (String, &'static str, u32) {
+        let (name, wide, n) = match e.ty.size() {
+            Some(1) => ("unsigned char", "unsigned int", 32),
+            Some(2) => ("unsigned short", "unsigned int", 32),
+            Some(8) => ("unsigned long", "unsigned long", 64),
+            _ => ("unsigned int", "unsigned int", 32),
+        };
+        (low::paren(&a.object(name), low::UNARY), wide, n)
+    }
+    fn read_bits(e: &Ex, a: &Addr) -> Text {
+        let ((u, wide, n), w, s) = (Self::unit(e, a), e.bits.unwrap(), e.shift);
+        let l = if n == 64 { "l" } else { "" };
+        let int = if w < 32 && n == 64 { "(int)" } else { "" };
+        let shifted = |op: &str, by: u32, x: String| if by == 0 { x } else { format!("({x} {op} {by})") };
+        if e.ty.is_signed() {
+            let (up, down) = (n - s - w, n - w);
+            let signed = if n == 64 { "long" } else { "int" };
+            let x = shifted("<<", up, if u.starts_with(&format!("*({wide}")) { u } else { format!("({wide}){u}") });
+            return match (down, int) {
+                (0, _) => (format!("({signed}){x}"), low::UNARY),
+                (_, "") => (format!("({signed}){x} >> {down}"), low::BINARY + 7),
+                _ => (format!("(int)(({signed}){x} >> {down})"), low::UNARY),
+            };
+        }
+        let mask = if w == 64 { u64::MAX } else { (1 << w) - 1 };
+        let x = format!("{} & {mask:#x}u{l}", shifted(">>", s, u));
+        if w < 32 { (format!("(int)({x})"), low::UNARY) } else { (x, low::BINARY + 4) }
+    }
+    /// Store into a bit-field: the code, and the value it then has.
+    fn write_bits(&mut self, e: &Ex, v: &Ex, at: usize) -> Res<(String, Text)> {
+        let mut a = e.place();
+        let mut before = String::new();
+        if !low::pure(&a.pointer().0) {
+            let t = self.temporary(at, "tmp", &ptr(void()))?;
+            before = format!("{t} = {}, ", a.pointer().0);
+            a = Addr::new((t.to_string(), low::POST), &void());
+        }
+        let ((u, wide, n), w, s) = (Self::unit(e, &a), e.bits.unwrap(), e.shift);
+        let l = if n == 64 { "l" } else { "" };
+        let mask = if w == 64 { u64::MAX } else { (1 << w) - 1 };
+        let keep = !(mask << s) & if n == 64 { u64::MAX } else { u32::MAX as u64 };
+        let e_ty = e.ty.unqual();
+        let v = self.value(v.clone());
+        let new = match convert(v.v.clone(), &v.ty, &e_ty) {
+            Some(Val::I(v)) => format!("{:#x}u{l}", (v as u64 & mask) << s),
+            _ => {
+                let x = self.to(&v, &e_ty);
+                let x = format!("({wide}){} & {mask:#x}u{l}", low::paren(&x, low::UNARY));
+                if s == 0 { format!("({x})") } else { format!("(({x}) << {s})") }
+            }
+        };
+        Ok((format!("{before}{u} = ({u} & {keep:#x}u{l}) | {new}"), Self::read_bits(e, &a)))
+    }
+    /// Copy a struct, or let a call store its result directly.
+    fn copy(&mut self, to: &Addr, e: &Ex) -> String {
+        match &e.call {
+            Some(c) => format!("{} = {c}", whole(&e.ty, &to.pointer())),
+            None => format!("__copy({}, {}, {})", low::paren(&to.pointer(), low::ASSIGN), low::paren(&e.text(), low::ASSIGN), e.ty.size().unwrap_or(0)),
+        }
+    }
+    /// The result of `call`: structs need a place.
+    fn result(&mut self, t: &Ty, call: String, at: usize) -> Res<Ex> {
+        let e = rvalue(t.clone(), None);
+        if t.record().is_none() {
+            return Ok(e.low((call, low::POST)));
+        }
+        self.by_value(t);
+        let tmp = self.temporary(at, "tmp", t)?;
+        let e = e.low((format!("({} = {call}, {tmp})", whole(t, &(tmp.to_string(), low::POST))), low::POST));
+        let direct = classes(t).is_some();
+        Ok(Ex { effect: Some(format!("{} = {call}", whole(t, &(tmp.to_string(), low::POST)))), call: direct.then_some(call), ..e })
     }
 
     fn is_type(&self, n: usize) -> bool {
@@ -442,7 +702,7 @@ impl Parser {
         let mut s = Spec::default();
         let mut found: Option<Ty> = None;
         let mut words: Vec<String> = vec![];
-        let mut konst = false;
+        let (mut konst, mut vol) = (false, false);
         loop {
             self.attributes()?;
             let w = self.text(0).to_string();
@@ -452,7 +712,8 @@ impl Parser {
                 "static" => s.stat = true,
                 "inline" | "__inline" | "__inline__" => s.inline = true,
                 "const" | "__const" | "__const__" => konst = true,
-                "volatile" | "__volatile__" | "__volatile" | "restrict" | "__restrict" | "__restrict__" | "register" | "auto" | "_Noreturn" | "__extension__" => {}
+                "volatile" | "__volatile__" | "__volatile" => vol = true,
+                "restrict" | "__restrict" | "__restrict__" | "register" | "auto" | "_Noreturn" | "__extension__" => {}
                 "_Thread_local" => return self.err("thread-local variables are not supported"),
                 "_Atomic" => return self.err("_Atomic is not supported"),
                 "_Complex" => return self.err("complex numbers are not supported"),
@@ -495,11 +756,7 @@ impl Parser {
                 "__builtin_va_list" if found.is_none() && words.is_empty() => found = Some(self.va_list.clone()),
                 _ => match self.lookup(&w) {
                     Some(Entity::Typedef(t)) if found.is_none() && words.is_empty() && self.t[self.i].kind == Kind::Ident => {
-                        let t = t.clone();
-                        if let Some(b) = self.body.as_mut() {
-                            b.typedefs.insert(w.clone(), t.decl(&w));
-                        }
-                        found = Some(t);
+                        found = Some(t.clone());
                     }
                     _ => break,
                 },
@@ -532,6 +789,7 @@ impl Parser {
             }
         };
         t.konst |= konst;
+        t.vol |= vol;
         Ok((s, t))
     }
 
@@ -677,7 +935,8 @@ impl Parser {
             loop {
                 match self.text(0) {
                     "const" | "__const" | "__const__" => base.konst = true,
-                    "volatile" | "__volatile__" | "__volatile" | "restrict" | "__restrict" | "__restrict__" => {}
+                    "volatile" | "__volatile__" | "__volatile" => base.vol = true,
+                    "restrict" | "__restrict" | "__restrict__" => {}
                     "__attribute__" | "__attribute" => {
                         self.attributes()?;
                         continue;
@@ -769,7 +1028,7 @@ impl Parser {
                 return self.err("a parameter cannot be void");
             }
             if let Some(n) = &name {
-                self.bind(n, Entity::Local(t.clone()));
+                self.bind(n, Entity::Local(t.clone(), n.clone()));
             }
             f.params.push((name, t));
             if !self.eat(",") {
@@ -835,7 +1094,6 @@ impl Parser {
         if self.static_assert()? || self.t[self.i].kind == Kind::Punct && self.eat("#") {
             return Ok(());
         }
-        let start = self.i;
         let (spec, base) = self.specifiers()?;
         if self.eat(";") {
             return Ok(());
@@ -858,7 +1116,7 @@ impl Parser {
                     self.globals[g].is_static |= spec.inline && !spec.ext;
                     self.globals[g].defined = true;
                     self.globals[g].ty = t.clone();
-                    return self.function(g, &t, start, at);
+                    return self.function(g, &t, at);
                 }
             } else {
                 if t.is_void() {
@@ -885,7 +1143,7 @@ impl Parser {
         let mut d = Data::default();
         // Uses inside belong to the data, not to the function around a static local.
         let body = self.body.take();
-        let r = self.initializer(t, Some(&mut d));
+        let r = self.initializer(t, Some(&mut d), None);
         self.body = body;
         let t = r?;
         d.bytes.resize(t.size().unwrap_or(0) as usize, 0);
@@ -895,29 +1153,36 @@ impl Parser {
         Ok(())
     }
 
-    fn function(&mut self, g: usize, t: &Ty, start: usize, at: usize) -> Res<()> {
+    fn function(&mut self, g: usize, t: &Ty, at: usize) -> Res<()> {
         let f = t.func().unwrap();
         self.body = Some(Body { ret: Some(f.ret.clone()), ..Default::default() });
         self.scopes.push(Scope::default());
-        for (name, t) in &f.params {
+        let mut sig = Func { ret: f.ret.clone(), params: vec![], variadic: f.variadic, proto: f.proto };
+        for (i, (name, t)) in f.params.iter().enumerate() {
             let Some(name) = name else { return self.err_at(at, "a parameter has no name") };
             self.complete(t, at)?;
-            self.bind(name, Entity::Local(t.clone()));
+            self.by_value(t);
+            let low = self.name(usize::MAX - i, name);
+            self.bind(name, Entity::Local(t.clone(), low.clone()));
+            sig.params.push((Some(low), t.clone()));
         }
+        self.by_value(&f.ret);
         if !f.ret.is_void() {
             self.complete(&f.ret, at)?;
         }
         self.i += 1;
-        while !self.eat("}") {
-            self.statement()?;
-        }
+        self.block(|p| {
+            while !p.eat("}") {
+                p.statement()?;
+            }
+            Ok(())
+        })?;
         self.scopes.pop();
         let body = self.body.take().unwrap();
         if let Some((l, at)) = body.gotos.iter().find(|(l, _)| !body.labels.contains(l)) {
             return self.err_at(*at, format!("no label `{l}' in this function"));
         }
-        let source = source(&self.t[start..self.i], start, &body.folded);
-        self.funcs.push(Func2 { global: g, source, body });
+        self.funcs.push(Func2 { global: g, sig, body });
         Ok(())
     }
 
@@ -930,7 +1195,6 @@ impl Parser {
         if matches!(*t.k, K::Float(16)) {
             return self.err_at(at, "long double is not supported");
         }
-        self.note(t);
         Ok(())
     }
 
@@ -968,18 +1232,18 @@ impl Parser {
                 self.complete(&t, at)?;
             } else {
                 self.no_vla(&t, at)?;
-                self.bind(&name, Entity::Local(t.clone()));
+                let low = self.name(at, &name);
+                self.bind(&name, Entity::Local(t.clone(), low.clone()));
                 let mut t = t;
                 if self.eat("=") {
-                    t = self.initializer(&t, None)?;
-                    if let K::Array(_, Some(_)) = &*t.k {
-                        let text = name.to_string();
-                        self.body.as_mut().unwrap().sizes.push((text, t.size().unwrap_or(0)));
+                    t = self.initializer(&t, None, Some(Addr::variable(&low, &t)))?;
+                    for (s, _) in std::mem::take(&mut self.init.code) {
+                        self.emit(&format!("{s};"));
                     }
-                    self.bind(&name, Entity::Local(t.clone()));
+                    self.bind(&name, Entity::Local(t.clone(), low.clone()));
                 }
                 self.complete(&t, at)?;
-                self.local(at, name.to_string(), &t, spec.align)?;
+                self.local(at, low.to_string(), &t, spec.align)?;
             }
             if !self.eat(",") {
                 break;
@@ -1006,12 +1270,13 @@ impl Parser {
         Ok(())
     }
 
-    fn condition(&mut self) -> Res<()> {
+    fn condition(&mut self) -> Res<String> {
         self.want("(")?;
         let at = self.i;
         let e = self.expr()?;
         self.scalar(&e, at)?;
-        self.want(")")
+        self.want(")")?;
+        Ok(self.value(e).text().0)
     }
 
     fn looped(&mut self) -> Res<()> {
@@ -1036,6 +1301,7 @@ impl Parser {
             if !self.body.as_mut().unwrap().labels.insert(l.clone()) {
                 return self.err_at(at, format!("label `{l}' is defined twice"));
             }
+            self.emit_label(&format!("{l}:"));
             return if self.is("}") { Ok(()) } else { self.statement() };
         }
         if self.is_type(0) {
@@ -1053,41 +1319,67 @@ impl Parser {
             }),
             ";" => Ok(()),
             "if" => {
-                self.condition()?;
-                self.scoped(|p| p.statement())?;
-                if self.eat("else") { self.scoped(|p| p.statement()) } else { Ok(()) }
+                let c = self.condition()?;
+                self.emit(&format!("if ({c}) {{"));
+                self.block(|p| p.statement())?;
+                if !self.eat("else") {
+                    self.emit("}");
+                } else if self.is("if") {
+                    self.body.as_mut().unwrap().prefix = "} else ".into();
+                    return self.scoped(|p| p.statement());
+                } else {
+                    self.emit("} else {");
+                    self.block(|p| p.statement())?;
+                    self.emit("}");
+                }
+                Ok(())
             }
             "while" => {
-                self.condition()?;
-                self.scoped(|p| p.looped())
+                let c = self.condition()?;
+                self.emit(&format!("while ({c}) {{"));
+                self.block(|p| p.looped())?;
+                self.emit("}");
+                Ok(())
             }
             "do" => {
-                self.scoped(|p| p.looped())?;
+                self.emit("do {");
+                self.block(|p| p.looped())?;
                 if !self.eat("while") {
                     return self.err("expected `while' after the body of `do'");
                 }
-                self.condition()?;
+                let c = self.condition()?;
+                self.emit(&format!("}} while ({c});"));
                 self.want(";")
             }
             "for" => self.scoped(|p| {
                 p.want("(")?;
+                let mut head = String::new();
                 if p.is_type(0) {
-                    p.local_declaration()?;
+                    let s = p.captured(0, |p| p.local_declaration())?;
+                    head = s.trim_end().trim_end_matches(';').replace(";\n", ", ");
                 } else if !p.eat(";") {
-                    p.expr()?;
+                    let e = p.expr()?;
+                    head = p.effect(&e);
                     p.want(";")?;
                 }
+                head += ";";
                 if !p.is(";") {
                     let at = p.i;
                     let e = p.expr()?;
                     p.scalar(&e, at)?;
+                    head += &format!(" {}", p.value(e).text().0);
                 }
                 p.want(";")?;
+                head += ";";
                 if !p.is(")") {
-                    p.expr()?;
+                    let e = p.expr()?;
+                    head += &format!(" {}", p.effect(&e));
                 }
                 p.want(")")?;
-                p.looped()
+                p.emit(&format!("for ({head}) {{"));
+                p.block(|p| p.looped())?;
+                p.emit("}");
+                Ok(())
             }),
             "switch" => {
                 self.want("(")?;
@@ -1097,7 +1389,10 @@ impl Parser {
                 }
                 self.want(")")?;
                 self.body.as_mut().unwrap().switches += 1;
-                self.scoped(|p| p.statement())?;
+                let c = self.value(e).text().0;
+                self.emit(&format!("switch ({c}) {{"));
+                self.block(|p| p.statement())?;
+                self.emit("}");
                 self.body.as_mut().unwrap().switches -= 1;
                 Ok(())
             }
@@ -1105,23 +1400,27 @@ impl Parser {
                 if body.switches == 0 {
                     return self.err_at(at, format!("`{word}' outside of a switch"));
                 }
+                let mut label = word.clone();
                 if word == "case" {
-                    self.case_label()?;
+                    label += &format!(" {}", self.case_label()?);
                     if self.eat("...") {
-                        self.case_label()?;
+                        label += &format!(" ... {}", self.case_label()?);
                     }
                 }
                 self.want(":")?;
+                self.emit_label(&format!("{label}:"));
                 if self.is("}") { Ok(()) } else { self.statement() }
             }
             "break" | "continue" => {
                 if body.loops == 0 && (word == "continue" || body.switches == 0) {
                     return self.err_at(at, format!("`{word}' outside of a loop"));
                 }
+                self.emit(&format!("{word};"));
                 self.want(";")
             }
             "goto" => {
                 let Some(l) = self.ident() else { return self.err("expected a label after goto") };
+                self.emit(&format!("goto {l};"));
                 self.body.as_mut().unwrap().gotos.push((l, at));
                 self.want(";")
             }
@@ -1131,6 +1430,7 @@ impl Parser {
                     if !ret.is_void() {
                         self.warn(at, "return without a value in a function that returns one");
                     }
+                    self.emit("return;");
                     return Ok(());
                 }
                 let e = self.expr()?;
@@ -1138,8 +1438,15 @@ impl Parser {
                     if !e.ty.is_void() {
                         return self.err_at(at, "return with a value in a void function");
                     }
+                    self.emit_effect(&e);
+                    self.emit("return;");
                 } else {
                     self.assignable(&ret, &e, at, "return value")?;
+                    let v = match ret.record() {
+                        Some(_) => e.call.clone().unwrap_or_else(|| whole(&ret, &e.text())),
+                        None => self.to(&e, &ret).0,
+                    };
+                    self.emit(&format!("return {v};"));
                 }
                 self.want(";")
             }
@@ -1147,7 +1454,8 @@ impl Parser {
             "else" => self.err_at(at, "`else' without `if'"),
             _ => {
                 self.i = at;
-                self.expr()?;
+                let e = self.expr()?;
+                self.emit_effect(&e);
                 self.want(";")
             }
         }
@@ -1179,9 +1487,12 @@ impl Parser {
             Some((None, o)) => Some(Val::I(o)),
             None => None,
         };
+        let place = e.place();
         match &*e.ty.k {
-            K::Array(t, _) => rvalue(ptr(t.clone()), v),
-            K::Func(_) => rvalue(ptr(e.ty.clone()), v),
+            K::Array(t, _) => rvalue(ptr(t.clone()), v).addr(place),
+            K::Func(_) => rvalue(ptr(e.ty.clone()), v).addr(place),
+            _ if e.lval && e.bits.is_some() => rvalue(Self::promote(&e), None).low(Self::read_bits(&e, &place)),
+            _ if e.lval && e.ty.is_scalar() => rvalue(e.ty.unqual(), None).low(place.object(&low::scalar(&e.ty).unwrap())),
             _ => Ex { ty: e.ty.unqual(), lval: false, v: if e.lval { None } else { e.v }, ..e },
         }
     }
@@ -1250,9 +1561,12 @@ impl Parser {
     fn expr(&mut self) -> Res<Ex> {
         let mut e = self.assign()?;
         while self.eat(",") {
+            let first = self.effect(&e);
             let r = self.assign()?;
-            e = self.value(r);
-            e.v = None;
+            let r = self.value(r);
+            let (value, effect) = (low::paren(&r.text(), low::ASSIGN), self.effect(&r));
+            e = rvalue(r.ty, None).low((format!("{first}, {value}"), low::COMMA));
+            e.effect = Some(if low::pure(&effect) { first } else { format!("{first}, {effect}") });
         }
         Ok(e)
     }
@@ -1267,14 +1581,52 @@ impl Parser {
         self.modifiable(&l, at)?;
         self.i += 1;
         let r = self.assign()?;
-        if op == "=" {
+        let place = l.place();
+        let new = if op == "=" {
             self.assignable(&l.ty, &r, at, "assignment")?;
+            r.clone()
         } else {
             let left = Ex { v: None, at: None, ..self.value(l.clone()) };
-            let r = self.binary_result(&op[..op.len() - 1], left, r, at)?;
+            let r = self.binary_result(&op[..op.len() - 1], left, r.clone(), at)?;
             self.assignable(&l.ty, &r, at, "assignment")?;
+            r
+        };
+        let result = rvalue(l.ty.unqual(), None);
+        if l.bits.is_some() {
+            let (code, value) = self.write_bits(&l, &new, at)?;
+            let e = rvalue(Self::promote(&l), None).low((format!("{code}, {}", value.0), low::COMMA));
+            return Ok(Ex { effect: Some(code), ..e });
         }
-        Ok(rvalue(l.ty.unqual(), None))
+        let Some(t) = low::scalar(&l.ty) else {
+            let v = self.value(new);
+            let effect = self.copy(&place, &v);
+            let text = self.copy(&place, &Ex { call: None, ..v });
+            return Ok(Ex { effect: Some(effect), ..result.low((text, low::POST)) });
+        };
+        let lv = place.object(&t).0;
+        if let (Some(p), true) = (l.ty.pointee(), op != "=") {
+            let r = self.value(r);
+            let size = p.size().unwrap_or(1);
+            let text = match r.v {
+                _ if size == 1 || low::scalar(p).is_some() => low::paren(&r.text(), low::ASSIGN),
+                Some(Val::I(n)) => (n * size as i64).to_string(),
+                _ => format!("{} * {size}", low::paren(&self.to(&r, &long(true)), low::MUL)),
+            };
+            return Ok(result.low((format!("{lv} {op} {text}"), low::ASSIGN)));
+        }
+        if op != "=" {
+            // Short only where that hides nothing: no conversion, no unsigned division.
+            let r = self.value(r);
+            let shift = op.contains("<<") || op.contains(">>");
+            let sizes = l.ty.size() >= new.ty.size() && l.ty.size() >= Some(4);
+            let same = if new.ty.is_float() { l.ty.is_float() && l.ty.size() == new.ty.size() } else { l.ty.is_int() && r.ty.is_int() && sizes };
+            if same && (new.ty.is_signed() || new.ty.is_float() || !matches!(op.as_str(), "/=" | "%=" | ">>=")) || !low::pure(&lv) {
+                let text = if same && !shift { self.to(&r, &new.ty) } else { r.text() };
+                return Ok(result.low((format!("{lv} {op} {}", low::paren(&text, low::ASSIGN)), low::ASSIGN)));
+            }
+        }
+        let text = self.to(&new, &l.ty);
+        Ok(result.low((format!("{lv} = {}", low::paren(&text, low::ASSIGN)), low::ASSIGN)))
     }
 
     fn modifiable(&self, e: &Ex, at: usize) -> Res<()> {
@@ -1287,28 +1639,9 @@ impl Parser {
         Ok(())
     }
 
-    /// The model gets to see the value of a constant expression in its place.
-    fn fold(&mut self, start: usize, e: &Ex) {
-        let (Some(Val::I(v)), true) = (&e.v, e.ty.is_int()) else { return };
-        let end = self.i;
-        // `5`, `-1` and `(N)` are fine as they are.
-        let parts = self.t[start..end].iter().filter(|t| !matches!(&*t.text, "(" | ")")).count();
-        if parts < 3 && !self.t[start].text.starts_with("sizeof") {
-            return;
-        }
-        let long = if e.ty.size() == Some(8) { "l" } else { "" };
-        let value = if e.ty.is_signed() { format!("{v}{long}") } else { format!("{}u{long}", *v as u64) };
-        if let Some(b) = self.recording() {
-            b.folded.retain(|f| f.0 < start || f.1 > end);
-            b.folded.push((start, end, value));
-        }
-    }
-
     fn ternary(&mut self) -> Res<Ex> {
         let at = self.i;
-        let e = self.ternary_parts(at)?;
-        self.fold(at, &e);
-        Ok(e)
+        self.ternary_parts(at)
     }
 
     fn ternary_parts(&mut self, at: usize) -> Res<Ex> {
@@ -1325,7 +1658,8 @@ impl Parser {
         };
         let (dead_a, dead_b) = ((taken == Some(false)) as u32, (taken == Some(true)) as u32);
         self.unevaluated += dead_a;
-        let a = if self.is(":") { c.clone() } else { self.expr()? };
+        let short = self.is(":");
+        let a = if short { c.clone() } else { self.expr()? };
         let a = self.value(a);
         self.unevaluated -= dead_a;
         self.want(":")?;
@@ -1348,21 +1682,29 @@ impl Parser {
             _ => return self.err_at(at, format!("the branches of ?: do not fit together: `{}' and `{}'", a.ty.decl(""), b.ty.decl(""))),
         };
         let v = match c.v {
-            Some(Val::I(0)) => convert(b.v, &b.ty, &t),
-            Some(Val::F(f)) if f == 0.0 => convert(b.v, &b.ty, &t),
-            Some(_) => convert(a.v, &a.ty, &t),
+            Some(Val::I(0)) => convert(b.v.clone(), &b.ty, &t),
+            Some(Val::F(f)) if f == 0.0 => convert(b.v.clone(), &b.ty, &t),
+            Some(_) => convert(a.v.clone(), &a.ty, &t),
             None => None,
         };
-        Ok(rvalue(t, v))
+        let mut side = |e: &Ex| match t.pointee() {
+            Some(p) => self.pointer_to(e, p),
+            None => self.to(e, &t),
+        };
+        let (x, y) = (side(&a), side(&b));
+        let choice = |x: &Text, y: &Text| format!("{} ? {} : {}", low::paren(&c.text(), low::BINARY), x.0, low::paren(y, low::COND));
+        let text = match taken {
+            Some(true) => x,
+            Some(false) => y,
+            None if short => (format!("{} ?: {}", low::paren(&c.text(), low::BINARY), low::paren(&y, low::COND)), low::COND),
+            None => (choice(&x, &y), low::COND),
+        };
+        Ok(rvalue(t, v).low(text))
     }
 
     fn binary(&mut self, min: usize) -> Res<Ex> {
-        const LEVELS: [&[&str]; 10] =
-            [&["||"], &["&&"], &["|"], &["^"], &["&"], &["==", "!="], &["<", ">", "<=", ">="], &["<<", ">>"], &["+", "-"], &["*", "/", "%"]];
-        let start = self.i;
         let mut l = self.cast()?;
         loop {
-            self.fold(start, &l);
             let at = self.i;
             let op = self.text(0).to_string();
             let Some(prec) = LEVELS.iter().position(|o| o.contains(&op.as_str())).filter(|&p| p >= min) else { return Ok(l) };
@@ -1375,7 +1717,9 @@ impl Parser {
     fn binary_result(&mut self, op: &str, l: Ex, r: Ex, at: usize) -> Res<Ex> {
         let (l, r) = (self.value(l), self.value(r));
         let bad = |p: &Self| p.err_at(at, format!("`{op}' cannot combine `{}' and `{}'", l.ty.decl(""), r.ty.decl("")));
-        let truth = |v: Option<bool>| Ok(rvalue(int_(true), v.map(|b| Val::I(b as i64))));
+        let level = LEVELS.iter().position(|o| o.contains(&op)).unwrap() as u8;
+        let plain = low::binary(op, level, &l.text(), &r.text());
+        let truth = |v: Option<bool>, text: Text| Ok(rvalue(int_(true), v.map(|b| Val::I(b as i64))).low(text));
         if op == "&&" || op == "||" {
             if !l.ty.is_scalar() || !r.ty.is_scalar() {
                 return bad(self);
@@ -1391,7 +1735,7 @@ impl Parser {
                 ("||", Some(true), _) => Some(true),
                 (_, Some(_), b) => b,
                 _ => None,
-            });
+            }, plain);
         }
         let compare = matches!(op, "==" | "!=" | "<" | ">" | "<=" | ">=");
         let (lp, rp) = (l.ty.pointee().cloned(), r.ty.pointee().cloned());
@@ -1406,27 +1750,34 @@ impl Parser {
                     _ if Self::is_null(&l) || Self::is_null(&r) => {}
                     _ => return bad(self),
                 }
-                return truth(None);
+                return truth(None, plain);
             }
             // Pointer arithmetic; void counts as one byte, as in GNU C.
             let step = |t: &Ty| if t.is_void() || t.func().is_some() { Some(1) } else { t.size() };
             let (p, n, pt) = match (&lp, &rp, op) {
                 (Some(a), Some(b), "-") if a.compat(b) => {
-                    self.note_step(a);
                     let (Some(size), v) = (step(a), (&l.v, &r.v)) else { return bad(self) };
                     let v = match v {
                         (Some(Val::A(s, x)), Some(Val::A(t, y))) if s == t && size > 0 => Some(Val::I((x - y) / size as i64)),
                         (Some(Val::I(x)), Some(Val::I(y))) if size > 0 => Some(Val::I((x - y) / size as i64)),
                         _ => None,
                     };
-                    return Ok(rvalue(long(true), v));
+                    let bytes = |e: &Ex| if size == 1 { e.text() } else { (format!("(void *){}", low::paren(&e.text(), low::UNARY)), low::UNARY) };
+                    let text = low::binary("-", 8, &bytes(&l), &bytes(&r));
+                    let text = if size > 1 { low::binary("/", 9, &text, &(size.to_string(), low::POST)) } else { text };
+                    return Ok(rvalue(long(true), v).low(text));
                 }
                 (Some(t), None, "+" | "-") if r.ty.is_int() => (&l, &r, t),
                 (None, Some(t), "+") if l.ty.is_int() => (&r, &l, t),
                 _ => return bad(self),
             };
             let Some(size) = step(pt) else { return self.err_at(at, "arithmetic on a pointer to an incomplete type") };
-            self.note_step(pt);
+            let mut to = p.place();
+            let sign = if op == "-" { -1 } else { 1 };
+            match n.v {
+                Some(Val::I(n)) => to.off += n.wrapping_mul(size as i64) * sign,
+                _ => to.terms.push((n.text(), n.ty.size() == Some(8), size as i64 * sign)),
+            }
             let v = match (&p.v, &n.v) {
                 (Some(v), Some(Val::I(n))) => {
                     let d = n.wrapping_mul(size as i64).wrapping_mul(if op == "-" { -1 } else { 1 });
@@ -1438,7 +1789,8 @@ impl Parser {
                 }
                 _ => None,
             };
-            return Ok(rvalue(p.ty.clone(), v));
+            let e = rvalue(p.ty.clone(), v);
+            return Ok(if matches!(e.v, Some(Val::I(_))) { e } else { e.addr(to) });
         }
         if !l.ty.is_arith() || !r.ty.is_arith() {
             return bad(self);
@@ -1450,6 +1802,12 @@ impl Parser {
         }
         self.usable(&t, at)?;
         let rt = if shift { r.ty.clone() } else { t.clone() };
+        let (mut x, y) = (self.to(&l, &t), if shift { r.text() } else { self.to(&r, &t) });
+        // The signedness decides which instruction this is.
+        if t.is_int() && !t.is_signed() && matches!(op, "/" | "%" | ">>" | "<" | ">" | "<=" | ">=") && l.v.is_none() && !x.0.starts_with("(unsigned") {
+            x = (format!("({}){}", low::scalar(&t).unwrap(), low::paren(&x, low::UNARY)), low::UNARY);
+        }
+        let text = low::binary(op, level, &x, &y);
         let (a, b) = (convert(l.v, &l.ty, &t), convert(r.v, &r.ty, &rt));
         let unsigned = !t.is_signed();
         let v = match (a, b) {
@@ -1462,7 +1820,7 @@ impl Parser {
                         ">" => a > b,
                         "<=" => a <= b,
                         _ => a >= b,
-                    }));
+                    }), text);
                 }
                 let v = match op {
                     "+" => a + b,
@@ -1482,7 +1840,7 @@ impl Parser {
                         ">" => o.is_gt(),
                         "<=" => o.is_le(),
                         _ => o.is_ge(),
-                    }));
+                    }), text);
                 }
                 let v = match op {
                     "+" => Some(a.wrapping_add(b)),
@@ -1511,7 +1869,7 @@ impl Parser {
             }
             _ => None,
         };
-        if compare { truth(None) } else { Ok(rvalue(t, v)) }
+        if compare { truth(None, text) } else { Ok(rvalue(t, v).low(text)) }
     }
 
     /// Values the assembler has no instructions for.
@@ -1537,15 +1895,24 @@ impl Parser {
         let e = self.cast()?;
         let e = self.value(e);
         if t.is_void() {
-            return Ok(rvalue(void(), None));
+            let s = self.effect(&e);
+            return Ok(rvalue(void(), None).low((s, low::COMMA)));
         }
         self.usable(&t, at)?;
         let float_ptr = |a: &Ty, b: &Ty| a.is_float() && b.pointee().is_some();
         if !t.is_scalar() && !(t.record().is_some() && t.compat(&e.ty)) || !e.ty.is_scalar() && t.is_scalar() || float_ptr(&t, &e.ty) || float_ptr(&e.ty, &t) {
             return self.err_at(at, format!("cannot cast `{}' to `{}'", e.ty.decl(""), t.decl("")));
         }
-        let v = convert(e.v, &e.ty, &t);
-        Ok(rvalue(t.unqual(), v))
+        let v = convert(e.v.clone(), &e.ty, &t);
+        let r = rvalue(t.unqual(), v);
+        if t.record().is_some() || t.pointee().is_some() && e.ty.pointee().is_some() {
+            return Ok(if matches!(r.v, Some(Val::I(_))) { r } else { r.addr(e.place()) });
+        }
+        let mut text = self.to(&e, &t);
+        if t.is_int() && e.ty.is_int() && low::scalar(&t.unqual()) != low::scalar(&e.ty) && !matches!(*t.k, K::Bool) && !text.0.starts_with(&format!("({})", low::scalar(&t.unqual()).unwrap())) {
+            text = (format!("({}){}", low::scalar(&t.unqual()).unwrap(), low::paren(&text, low::UNARY)), low::UNARY);
+        }
+        Ok(if t.pointee().is_some() && r.v.is_none() { r.addr(Addr::new(text, &void())) } else { r.low(text) })
     }
 
     fn unary(&mut self) -> Res<Ex> {
@@ -1555,7 +1922,7 @@ impl Parser {
             "++" | "--" => {
                 self.i += 1;
                 let e = self.unary()?;
-                self.step(e, at)
+                self.step(e, at, &op, false)
             }
             "&" => {
                 self.i += 1;
@@ -1563,8 +1930,10 @@ impl Parser {
                 if e.bits.is_some() || !e.lval && e.ty.func().is_none() {
                     return self.err_at(at, "cannot take the address of this");
                 }
+                let place = e.place();
                 let v = e.at.map(|(s, o)| s.map_or(Val::I(o), |s| Val::A(s, o)));
-                Ok(rvalue(ptr(e.ty), v))
+                let r = rvalue(ptr(e.ty), v);
+                Ok(if matches!(r.v, Some(Val::I(_))) { r } else { r.addr(place) })
             }
             "*" => {
                 self.i += 1;
@@ -1573,9 +1942,6 @@ impl Parser {
             }
             "+" | "-" | "~" | "!" => {
                 self.i += 1;
-                let start = self.i;
-                let literal = self.t.get(self.i).map_or(String::new(), |t| t.text.to_string());
-                let known = self.recording().map_or(0, |b| b.floats.len());
                 let e = self.cast()?;
                 let e = self.value(e);
                 if op == "!" {
@@ -1586,26 +1952,22 @@ impl Parser {
                         Some(Val::A(..)) => Some(Val::I(0)),
                         None => None,
                     };
-                    return Ok(rvalue(int_(true), v));
+                    return Ok(rvalue(int_(true), v).low((format!("!{}", low::paren(&e.text(), low::UNARY)), low::UNARY)));
                 }
                 if !e.ty.is_arith() || op == "~" && !e.ty.is_int() {
                     return self.err_at(at, format!("`{op}' cannot be applied to `{}'", e.ty.decl("")));
                 }
                 self.usable(&e.ty, at)?;
                 let t = Self::promote(&e);
+                let mut text = self.to(&e, &t);
+                if op != "+" {
+                    let space = if text.0.starts_with(&*op) { " " } else { "" };
+                    text = (format!("{op}{space}{}", low::paren(&text, low::UNARY)), low::UNARY);
+                }
                 // `-2.9` is one constant for the model, or it may forget the minus.
-                if let (true, Some(b)) = (op == "-" && !e.ty.is_int() && self.i == start + 1, self.recording()) {
-                    if let Some(k) = b.floats.iter().position(|f| f.0 == literal) {
-                        let (name, mut bytes) = b.floats[k].clone();
-                        *bytes.last_mut().unwrap() ^= 0x80;
-                        if b.floats.len() > known {
-                            b.floats.pop();
-                        }
-                        let name = format!("-{name}");
-                        if !b.floats.iter().any(|f| f.0 == name) {
-                            b.floats.push((name, bytes));
-                        }
-                    }
+                if let (true, true, Some(Val::F(f))) = (t.is_float() && op == "-", e.is_literal() && !e.text().0.starts_with('-'), &e.v) {
+                    let bytes = if t.size() == Some(4) { (-*f as f32).to_le_bytes().to_vec() } else { (-f).to_le_bytes().to_vec() };
+                    self.known_float(&text.0, bytes);
                 }
                 let v = match (op.as_str(), convert(e.v, &e.ty, &t)) {
                     ("-", Some(Val::I(i))) => Some(Val::I(wrap(i.wrapping_neg(), &t))),
@@ -1613,7 +1975,7 @@ impl Parser {
                     ("~", Some(Val::I(i))) => Some(Val::I(wrap(!i, &t))),
                     (_, v) => v,
                 };
-                Ok(rvalue(t, v))
+                Ok(rvalue(t, v).low(text))
             }
             "sizeof" | "_Alignof" | "__alignof__" => {
                 self.i += 1;
@@ -1648,18 +2010,42 @@ impl Parser {
         }
     }
 
-    fn step(&mut self, e: Ex, at: usize) -> Res<Ex> {
+    fn step(&mut self, e: Ex, at: usize, op: &str, after: bool) -> Res<Ex> {
         self.modifiable(&e, at)?;
         if !e.ty.is_scalar() {
             return self.err_at(at, "++ and -- need a number or a pointer");
         }
-        if let Some(t) = e.ty.pointee().cloned() {
+        let place = e.place();
+        let result = rvalue(e.ty.unqual(), None);
+        if e.bits.is_some() {
+            let old = self.value(e.clone());
+            let new = self.binary_result(&op[..1], old.clone(), rvalue(int_(true), Some(Val::I(1))), at)?;
+            let (code, value) = self.write_bits(&e, &new, at)?;
+            let text = if after {
+                // The token after a postfix operator's operand is free as a key: it is the operator.
+                let t = self.temporary(usize::MAX / 2 + at, "old", &old.ty)?;
+                format!("{t} = {}, {code}, {t}", old.text().0)
+            } else {
+                format!("{code}, {}", value.0)
+            };
+            return Ok(Ex { effect: Some(code), ..rvalue(Self::promote(&e), None).low((text, low::COMMA)) });
+        }
+        let lv = place.object(&low::scalar(&e.ty).unwrap());
+        if let Some(t) = e.ty.pointee() {
             if t.size().is_none() && !t.is_void() {
                 return self.err_at(at, "arithmetic on a pointer to an incomplete type");
             }
-            self.note_step(&t);
+            let size = t.size().unwrap_or(1) as i64;
+            if low::scalar(t).is_none() && size != 1 {
+                let code = format!("{} {}= {size}", lv.0, &op[..1]);
+                let mut to = Addr::new((code.clone(), low::ASSIGN), t);
+                if after {
+                    to.off = if op == "++" { -size } else { size };
+                }
+                return Ok(Ex { effect: Some(code), ..result.addr(to) });
+            }
         }
-        Ok(rvalue(e.ty.unqual(), None))
+        Ok(result.low(if after { (format!("{}{op}", low::paren(&lv, low::POST)), low::POST) } else { (format!("{op}{}", low::paren(&lv, low::UNARY)), low::UNARY) }))
     }
 
     fn deref(&mut self, e: Ex, at: usize) -> Res<Ex> {
@@ -1668,13 +2054,13 @@ impl Parser {
         if t.is_void() {
             return self.err_at(at, "cannot dereference a void pointer");
         }
-        self.note(&t);
+        let low = e.low.clone();
         let place = match e.v {
             Some(Val::A(s, o)) => Some((Some(s), o)),
             Some(Val::I(o)) => Some((None, o)),
             _ => None,
         };
-        Ok(Ex { lval: t.func().is_none(), ty: t, bits: None, v: None, at: place })
+        Ok(Ex { lval: t.func().is_none(), at: place, low, ..rvalue(t, None) })
     }
 
     fn member(&mut self, e: Ex, at: usize) -> Res<Ex> {
@@ -1684,10 +2070,14 @@ impl Parser {
             return self.err_at(at, format!("`{}' is incomplete", r.name));
         }
         let Some((_, f)) = r.find(&name) else { return self.err_at(self.i - 1, format!("`{}' has no member `{name}'", r.name)) };
-        self.note(&e.ty);
         let mut t = f.ty.clone();
         t.konst |= e.ty.konst;
-        Ok(Ex { ty: t, lval: e.lval, bits: f.bits.map(|b| b.1), v: None, at: e.at.map(|(s, o)| (s, o + f.off as i64)) })
+        t.vol |= e.ty.vol;
+        let mut to = e.place().plus(f.off);
+        to.note += if to.note.is_empty() { "" } else { "." };
+        to.note += &name;
+        // Members of a returned struct are in memory too, but cannot be assigned to.
+        Ok(Ex { lval: true, bits: f.bits.map(|b| b.1), shift: f.bits.map_or(0, |b| b.0), at: e.at.map(|(s, o)| (s, o + f.off as i64)), ..rvalue(t, None).addr(to) })
     }
 
     fn postfix(&mut self) -> Res<Ex> {
@@ -1716,8 +2106,9 @@ impl Parser {
                     e = self.member(s, at)?;
                 }
                 "++" | "--" => {
+                    let op = self.text(0).to_string();
                     self.i += 1;
-                    e = self.step(e, at)?;
+                    e = self.step(e, at, &op, true)?;
                 }
                 _ => return Ok(e),
             }
@@ -1728,6 +2119,9 @@ impl Parser {
         let f = self.value(f);
         let Some(t) = f.ty.pointee().filter(|t| t.func().is_some()).cloned() else { return self.err_at(at, "this is not a function") };
         let sig = t.func().unwrap();
+        let direct = matches!(&f.v, Some(Val::A(s, 0)) if f.text().0 == *s);
+        let callee = if direct { f.text().0 } else { format!("(({}){})", low::signature(sig, "(*)", false), low::paren(&f.text(), low::UNARY)) };
+        let mut args: Vec<String> = vec![];
         let (mut n, mut outgoing) = (0, 0);
         while !self.is(")") {
             let here = self.i;
@@ -1743,6 +2137,17 @@ impl Parser {
                 None if a.ty.is_void() => return self.err_at(here, "a void value cannot be an argument"),
                 None => {}
             }
+            let text = match sig.params.get(n) {
+                _ if a.ty.record().is_some() => {
+                    self.by_value(&a.ty);
+                    a.call.clone().unwrap_or_else(|| whole(&a.ty, &a.text()))
+                }
+                Some((_, p)) => low::paren(&self.to(&a, p), low::ASSIGN),
+                None if a.ty.is_float() => low::paren(&self.to(&a, &float(8)), low::ASSIGN),
+                None if a.ty.pointee().is_some() && matches!(a.v, Some(Val::I(_))) => format!("(void *){}", low::paren(&a.text(), low::UNARY)),
+                None => low::paren(&a.text(), low::ASSIGN),
+            };
+            args.push(text);
             n += 1;
             // An upper bound: small structs may fit into registers.
             outgoing += if a.ty.record().is_some() { a.ty.size().unwrap_or(0).next_multiple_of(8) } else if n > 6 { 8 } else { 0 };
@@ -1755,15 +2160,10 @@ impl Parser {
             return self.err_at(at, format!("too few arguments: `{}'", t.decl("f")));
         }
         self.usable(&sig.ret, at)?;
-        self.note(&sig.ret);
-        let size = sig.ret.record().and_then(|_| sig.ret.size()).unwrap_or(0);
         if let Some(b) = self.recording() {
-            if size > 0 {
-                b.results.push(size);
-            }
             b.outgoing = b.outgoing.max(outgoing);
         }
-        Ok(rvalue(sig.ret.clone(), None))
+        self.result(&sig.ret, format!("{callee}({})", args.join(", ")), at)
     }
 
     fn number(&mut self, s: &str, at: usize) -> Res<Ex> {
@@ -1782,10 +2182,8 @@ impl Parser {
             let t = float(size);
             self.usable(&t, at)?;
             let bytes = if size == 4 { (v as f32).to_le_bytes().to_vec() } else { v.to_le_bytes().to_vec() };
-            if let Some(b) = self.recording().filter(|b| !b.floats.iter().any(|f| f.0 == s)) {
-                b.floats.push((s.to_string(), bytes));
-            }
-            return Ok(rvalue(t, Some(Val::F(v))));
+            self.known_float(s, bytes);
+            return Ok(rvalue(t, Some(Val::F(v))).low((s.to_string(), low::POST)));
         }
         let body = l.trim_end_matches(['u', 'l']);
         let suffix = &l[body.len()..];
@@ -1810,7 +2208,7 @@ impl Parser {
             2 if may_unsigned => llong(false),
             _ => return self.err_at(at, format!("`{s}' is too large")),
         };
-        Ok(rvalue(t, Some(Val::I(v as i64))))
+        Ok(Ex { low: Low::Text(s.to_string(), low::POST), ..rvalue(t, Some(Val::I(v as i64))) })
     }
 
     /// One or more adjacent string literals: spelling, bytes with terminator, element type.
@@ -1841,17 +2239,18 @@ impl Parser {
     fn string_object(&mut self, spelling: String, bytes: Vec<u8>, elem: Ty) -> Ex {
         let width = elem.size().unwrap();
         let t = ty(K::Array(elem, Some(bytes.len() as u64 / width)));
+        let place = Addr::new((spelling.clone(), low::POST), flat_element(&t));
         let sym = if self.unevaluated > 0 {
             None
         } else if let Some(b) = self.body.as_mut() {
-            if !b.strings.iter().any(|s| s.0 == spelling) {
+            if !b.strings.iter().any(|s| s.0 == spelling && s.1 == bytes) {
                 b.strings.push((spelling, bytes, width));
             }
             None
         } else {
             Some(self.anonymous(t.clone(), Data { bytes, relocs: BTreeMap::new() }, true))
         };
-        Ex { ty: t, lval: true, bits: None, v: None, at: sym.map(|s| (Some(s), 0)) }
+        Ex { lval: true, at: sym.map(|s| (Some(s), 0)), ..rvalue(t, None).addr(place) }
     }
 
     /// Unnamed static data, for strings and compound literals in global initialisers.
@@ -1884,7 +2283,7 @@ impl Parser {
                     2 => c[0].0 as u16 as i64,
                     _ => c[0].0 as i32 as i64,
                 };
-                return Ok(rvalue(int_(true), Some(Val::I(v))));
+                return Ok(Ex { low: Low::Text(t.text.to_string(), low::POST), ..rvalue(int_(true), Some(Val::I(v))) });
             }
             Kind::Str => {
                 let (s, b, t) = self.string()?;
@@ -1899,23 +2298,34 @@ impl Parser {
                 let t = self.type_name()?;
                 self.want(")")?;
                 if self.body.is_some() {
-                    let t = self.initializer(&t, None)?;
+                    let name = self.name(at, "literal");
+                    let t = self.initializer(&t, None, Some(Addr::variable(&name, &t)))?;
+                    let code: Vec<String> = std::mem::take(&mut self.init.code).into_iter().map(|c| c.0).collect();
                     self.complete(&t, at)?;
-                    self.local(at, format!("compound literal ({})", t.decl("")), &t, 0)?;
-                    return Ok(Ex { ty: t, lval: true, bits: None, v: None, at: None });
+                    self.local(at, name.to_string(), &t, 0)?;
+                    let mut place = Addr::variable(&name, &t);
+                    place.base = (format!("({}, {})", code.join(", "), place.pointer().0), low::POST);
+                    place.var = false;
+                    return Ok(Ex { lval: true, ..rvalue(t, None).addr(place) });
                 }
                 let mut d = Data::default();
-                let t = self.initializer(&t, Some(&mut d))?;
+                let t = self.initializer(&t, Some(&mut d), None)?;
                 d.bytes.resize(t.size().unwrap_or(0) as usize, 0);
                 let s = self.anonymous(t.clone(), d, t.konst);
-                return Ok(Ex { ty: t, lval: true, bits: None, v: None, at: Some((Some(s), 0)) });
+                return Ok(Ex { lval: true, at: Some((Some(s), 0)), ..rvalue(t, None) });
             }
             "(" if self.text(1) == "{" && self.body.is_some() => {
                 // GNU statement expression: the value of the last statement.
                 self.i += 2;
                 self.scopes.push(Scope::default());
                 let mut last = rvalue(void(), None);
+                let body = self.body.as_mut().unwrap();
+                let outer = (std::mem::take(&mut body.text), std::mem::take(&mut body.prefix));
+                body.depth += 1;
                 while !self.eat("}") {
+                    if !matches!(&last.low, Low::Text(s, _) if s.is_empty()) {
+                        self.emit_effect(&last);
+                    }
                     let start = self.i;
                     let statement = self.is_type(0) || listed(" { if for while do switch return goto break continue case default ; ", self.text(0)) || self.text(1) == ":";
                     if statement {
@@ -1930,7 +2340,15 @@ impl Parser {
                 }
                 self.scopes.pop();
                 self.want(")")?;
-                return Ok(last);
+                let value = last.text().0;
+                if !value.is_empty() {
+                    self.emit(&format!("{value};"));
+                }
+                let body = self.body.as_mut().unwrap();
+                body.depth -= 1;
+                let text = format!("({{\n{}{}}})", body.text, "    ".repeat(body.depth));
+                (body.text, body.prefix) = outer;
+                return Ok(rvalue(last.ty, None).low((text, low::POST)));
             }
             "(" => {
                 self.i += 1;
@@ -1946,11 +2364,11 @@ impl Parser {
             return self.builtin(&name, at);
         }
         match self.lookup(&name).cloned() {
-            Some(Entity::Local(t)) => Ok(Ex { ty: t, lval: true, bits: None, v: None, at: None }),
+            Some(Entity::Local(t, low)) => {
+                let place = Addr::variable(&low, &t);
+                Ok(Ex { lval: true, ..rvalue(t, None).addr(place) })
+            }
             Some(Entity::Enum(v)) => {
-                if let Some(b) = self.recording() {
-                    b.enums.insert(name.to_string(), v);
-                }
                 Ok(rvalue(int_(true), Some(Val::I(v))))
             }
             Some(Entity::Global(g)) => {
@@ -1961,13 +2379,14 @@ impl Parser {
                         None => drop(self.roots.insert(g)),
                     }
                 }
-                Ok(Ex { lval: t.func().is_none(), ty: t, bits: None, v: None, at: Some((Some(sym), 0)) })
+                let place = Addr::variable(&sym, &t);
+                Ok(Ex { lval: t.func().is_none(), at: Some((Some(sym), 0)), ..rvalue(t, None).addr(place) })
             }
             Some(Entity::Typedef(_)) => self.err_at(at, format!("`{name}' is a type, not a value")),
             None if matches!(&*name, "__func__" | "__FUNCTION__" | "__PRETTY_FUNCTION__") && self.body.is_some() => {
                 let f = self.globals.iter().rev().find(|g| g.defined && g.ty.func().is_some()).map_or(String::new(), |g| g.sym.clone());
                 let bytes = [f.as_bytes(), &[0]].concat();
-                Ok(self.string_object(name.to_string(), bytes, char_()))
+                Ok(self.string_object(format!("\"{f}\""), bytes, char_()))
             }
             None if self.is("(") => self.err_at(at, format!("function `{name}' is not declared (missing #include?)")),
             None => self.err_at(at, format!("`{name}' is not declared")),
@@ -1981,7 +2400,7 @@ impl Parser {
                 let t = self.type_name()?;
                 self.want(",")?;
                 self.unevaluated += 1;
-                let mut e = self.member(Ex { ty: t, lval: true, bits: None, v: None, at: Some((None, 0)) }, at)?;
+                let mut e = self.member(Ex { lval: true, at: Some((None, 0)), ..rvalue(t, None) }, at)?;
                 while !self.is(")") {
                     if self.eat(".") {
                         e = self.member(e, at)?;
@@ -1997,24 +2416,28 @@ impl Parser {
                 rvalue(long(false), e.at.map(|(_, o)| Val::I(o)))
             }
             "__builtin_va_arg" => {
-                self.assign()?;
+                let list = self.assign()?;
+                let list = self.value(list).text();
                 self.want(",")?;
                 let t = self.type_name()?;
                 self.complete(&t, at)?;
-                rvalue(t, None)
+                self.result(&t, format!("__va_arg({}, {})", low::paren(&list, low::ASSIGN), low::passed(&t)), at)?
             }
             "__builtin_va_start" | "__builtin_va_end" | "__builtin_va_copy" => {
+                let mut args = vec![];
                 while !self.is(")") {
-                    self.assign()?;
+                    let e = self.assign()?;
+                    args.push(low::paren(&self.value(e).text(), low::ASSIGN));
                     self.eat(",");
                 }
-                rvalue(void(), None)
+                rvalue(void(), None).low((format!("{}({})", name.replace("builtin_", ""), args.join(", ")), low::POST))
             }
             _ => return self.err_at(at, format!("`{name}' is not supported")),
         };
         self.want(")")?;
-        let va = self.va_list.clone();
-        self.note(&va);
+        if let Some(b) = self.recording() {
+            b.varargs |= name.starts_with("__builtin_va");
+        }
         Ok(r)
     }
 
@@ -2046,11 +2469,20 @@ impl Parser {
 
     /// Parse an initialiser for `t`. With `d`, everything must be constant and is stored.
     /// Returns the type with its array length filled in.
-    fn initializer(&mut self, t: &Ty, mut d: Option<&mut Data>) -> Res<Ty> {
+    /// Local variables are at `to`; the code is then in `self.init.code`.
+    fn initializer(&mut self, t: &Ty, mut d: Option<&mut Data>, to: Option<Addr>) -> Res<Ty> {
+        let outer = std::mem::replace(&mut self.init, Init { to: to.clone(), ..Default::default() });
         let n = self.init(t, 0, &mut d)?;
-        if let K::Array(e, None) = &*t.k {
-            return Ok(Ty { konst: t.konst, ..ty(K::Array(e.clone(), Some(n))) });
+        let mut init = std::mem::replace(&mut self.init, outer);
+        let t = &match &*t.k {
+            K::Array(e, None) => Ty { konst: t.konst, ..ty(K::Array(e.clone(), Some(n))) },
+            _ => t.clone(),
+        };
+        if let Some(to) = to.filter(|_| init.clear || payload(t).is_none_or(|n| init.bytes < n)) {
+            init.code.retain(|c| !c.1);
+            init.code.insert(0, (format!("__zero({}, {})", to.pointer().0, t.size().unwrap_or(0)), true));
         }
+        self.init.code = init.code;
         if t.size().is_none() {
             return self.err("this type is incomplete and cannot be initialised");
         }
@@ -2079,7 +2511,12 @@ impl Parser {
                 }
                 match d {
                     Some(d) => d.put(off, &bytes),
-                    None => drop(self.string_object(spelling, bytes, st)),
+                    None => {
+                        let to = self.init.to.as_ref().map_or(String::new(), |a| a.plus(off).pointer().0);
+                        self.init.bytes += bytes.len() as u64;
+                        self.init.code.push((format!("__copy({to}, {spelling}, {})", bytes.len()), false));
+                        self.string_object(spelling, bytes, st);
+                    }
                 }
                 if braced {
                     self.eat(",");
@@ -2105,7 +2542,18 @@ impl Parser {
                 let warnings = self.warnings.len();
                 let e = self.assign()?;
                 if t.compat(&e.ty) {
-                    return if d.is_some() { self.err_at(at, "initialiser is not a constant") } else { Ok(0) };
+                    if d.is_some() {
+                        return self.err_at(at, "initialiser is not a constant");
+                    }
+                    let (e, to) = (self.value(e), self.init.to.clone().unwrap().plus(off));
+                    let code = self.copy(&to, &e);
+                    self.init.code.push((code, false));
+                    self.init.bytes += payload(t).unwrap_or(0);
+                    self.init.clear |= payload(t).is_none() && off > 0;
+                    if off == 0 && payload(t).is_none() {
+                        self.init.bytes = u64::MAX / 2;
+                    }
+                    return Ok(0);
                 }
                 self.warnings.truncate(warnings);
                 self.i = at;
@@ -2120,6 +2568,12 @@ impl Parser {
             let e = self.value(e);
             let v = convert(e.v, &e.ty, t);
             self.store(t, off, None, v, d, at)?;
+        } else if let Some(to) = self.init.to.clone() {
+            let text = low::paren(&self.to(&e, t), low::ASSIGN);
+            let place = to.plus(off).object(&low::scalar(t).unwrap()).0;
+            let zero = matches!(e.v, Some(Val::I(0))) && !e.lval;
+            self.init.code.push((format!("{place} = {text}"), zero));
+            self.init.bytes += t.size().unwrap_or(0);
         }
         Ok(0)
     }
@@ -2226,6 +2680,12 @@ impl Parser {
                 let e = self.assign()?;
                 self.assignable(&et, &e, at, "initialiser")?;
                 let e = self.value(e);
+                if let (None, Some(to), Some((shift, w))) = (&d, self.init.to.clone(), bits) {
+                    let field = Ex { lval: true, bits: Some(w), shift, ..rvalue(et.clone(), None).addr(to.plus(off + eo)) };
+                    let (code, _) = self.write_bits(&field, &e, at)?;
+                    self.init.code.push((code, matches!(e.v, Some(Val::I(0)))));
+                    self.init.clear = true;
+                }
                 self.store(&et, off + eo, bits, convert(e.v, &e.ty, &et), d, at)?;
             } else {
                 self.init(&et, off + eo, d)?;
@@ -2270,33 +2730,33 @@ impl Parser {
             }
             data += &emit_global(g);
         }
-        let funcs = std::mem::take(&mut self.funcs);
-        let funcs = funcs.iter().filter(|f| reached.contains(&f.global)).map(|f| self.task(f)).collect();
-        Module { data, funcs, warnings: self.warnings }
+        let mut funcs = std::mem::take(&mut self.funcs);
+        funcs.retain(|f| reached.contains(&f.global));
+        let low = self.low_file(&data, &funcs);
+        let funcs = funcs.iter().map(|f| self.task(f)).collect();
+        Module { data, funcs, warnings: self.warnings, low }
     }
 
     /// Give everything local a place, so the model does no arithmetic on it.
     fn frame(&self, f: &Func, b: &Body, arrivals: &[Arrival]) -> (Vec<String>, String, String) {
-        let (mut lines, mut used, mut seen) = (vec![], 0u64, HashMap::<String, u32>::new());
+        let (mut lines, mut used) = (vec![], 0u64);
         let (mut stores, mut leave) = (String::new(), String::new());
-        let mut slot = |name: &str, t: Option<&Ty>, size: u64, align: u64| -> i64 {
+        let mut slot = |what: String, var: Option<(&str, &Ty)>, size: u64, align: u64| -> i64 {
             used = (used + size).next_multiple_of(align);
-            let n = seen.entry(name.to_string()).and_modify(|n| *n += 1).or_insert(1);
-            let which = if *n > 1 { format!(" (declaration {n} of this name)") } else { String::new() };
             let base = used;
-            lines.push(format!("  -{base}(%rbp): {name}{which}, {size} bytes\n"));
-            if let Some(t) = t {
-                lines.extend(places(name, t, |o| format!("{}(%rbp)", o as i64 - base as i64)));
+            lines.push(format!("  -{base}(%rbp): {what}\n"));
+            if let Some((name, t)) = var {
+                lines.extend(places(&b.text, name, t, |o| format!("{}(%rbp)", o as i64 - base as i64)));
             }
             -(base as i64)
         };
         if classes(&f.ret).is_none() && f.ret.record().is_some() {
-            let at = slot("address of the space for the result", None, 8, 8);
+            let at = slot("address of the space for the result, 8 bytes".into(), None, 8, 8);
             stores += &format!("    movq %rdi, {at}(%rbp)\n");
             leave = format!("    movq {at}(%rbp), %rax\n");
         }
         if f.variadic {
-            let at = slot("register save area", None, 176, 16);
+            let at = slot("register save area, 176 bytes".into(), None, 176, 16);
             stores.extend(INT_REGS.iter().zip(0..).map(|(r, i)| format!("    movq %{r}, {}(%rbp)\n", at + i * 8)));
             stores.extend((0..8).map(|i| format!("    movaps %xmm{i}, {}(%rbp)\n", at + 48 + i * 16)));
         }
@@ -2307,7 +2767,8 @@ impl Parser {
                 Arrival::Regs(regs) => {
                     let (size, record) = (t.size().unwrap_or(8), t.record().is_some());
                     // Whole registers are stored for structs.
-                    let at = if record { slot(name, Some(t), size.next_multiple_of(8), 8) } else { slot(name, Some(t), size, t.align()) };
+                    let (size8, align) = if record { (size.next_multiple_of(8), 8) } else { (size, t.align()) };
+                    let at = slot(low::variable(name, t), Some((name, t)), size8, align);
                     for (r, i) in regs.iter().zip(0..) {
                         let (op, r) = match (r.starts_with('x'), if record { 8 } else { size }) {
                             (true, 4) => ("movss", format!("%{r}")),
@@ -2318,23 +2779,19 @@ impl Parser {
                     }
                 }
                 Arrival::Stack(at) => {
-                    params.push(format!("  {at}(%rbp): {name}, {} bytes\n", t.size().unwrap_or(8)));
-                    params.extend(places(name, t, |o| format!("{}(%rbp)", at + o)));
+                    params.push(format!("  {at}(%rbp): {}\n", low::variable(name, t)));
+                    params.extend(places(&b.text, name, t, |o| format!("{}(%rbp)", at + o)));
                 }
             }
         }
-        for (_, name, t, align) in &b.locals {
-            slot(name, Some(t), t.size().unwrap_or(0), *align);
+        for (_, name, t, align) in b.locals.iter().filter(|l| low::mentions(&b.text, &l.1)) {
+            slot(low::variable(name, t), Some((name, t)), t.size().unwrap_or(0), *align);
         }
         // Intermediate values get slots of their own too.
         let mut free = used.next_multiple_of(8);
         let slots: Vec<String> = (1..=8).map(|i| format!("-{}(%rbp)", free + i * 8)).collect();
         lines.push(format!("  free 8-byte slots for intermediate values: {}\n", slots.join(", ")));
         free += 64;
-        for (i, size) in b.results.iter().enumerate() {
-            free = (free + size).next_multiple_of(16);
-            lines.push(format!("  -{free}(%rbp): free, {size} bytes, for the struct result of call {}\n", i + 1));
-        }
         let total = (free + b.outgoing).next_multiple_of(16);
         if b.outgoing > 0 {
             lines.push("  0(%rsp) and up: only for arguments that travel on the stack; store them here, do not push\n".into());
@@ -2344,12 +2801,72 @@ impl Parser {
         (params, enter, format!("{leave}    leave\n    ret\n"))
     }
 
+    /// Everything in one file that gcc takes, with the global data as assembly.
+    fn low_file(&self, data: &str, funcs: &[Func2]) -> String {
+        let mut s = String::from("// gcc -x c -std=gnu17 -w -fpermissive -fno-builtin -fno-strict-aliasing -fwrapv -fno-pie -no-pie\n");
+        s += "#define __copy __builtin_memmove\n#define __zero(to, n) __builtin_memset(to, 0, n)\n#define __va_start(l, last) __builtin_va_start(*(__builtin_va_list *)(l), last)\n";
+        s += "#define __va_arg(l, t) __builtin_va_arg(*(__builtin_va_list *)(l), t)\n#define __va_end(l)\n#define __va_copy(to, from) __builtin_memcpy(to, from, 24)\n\n";
+        let mut records: Vec<&Ty> = vec![];
+        for t in funcs.iter().flat_map(|f| &f.body.records) {
+            if !records.iter().any(|r| r.record().unwrap().name == t.record().unwrap().name) {
+                records.push(t);
+                let size = t.size().unwrap_or(0);
+                // Only how it is passed matters.
+                let parts: String = match classes(t) {
+                    None => format!("char bytes[{size}]; "),
+                    Some(c) => c.iter().enumerate().map(|(i, sse)| match (sse, size - i as u64 * 8) {
+                        (true, 8..) => format!("double p{i}; "),
+                        (true, _) => format!("float p{i}; "),
+                        (_, 8..) => format!("long p{i}; "),
+                        (_, 4) => format!("int p{i}; "),
+                        (_, n) => format!("char p{i}[{n}]; "),
+                    }).collect(),
+                };
+                s += &format!("{} {{ {parts}}};\n", low::passed(t));
+            }
+        }
+        let used: BTreeSet<usize> = funcs.iter().flat_map(|f| f.body.globals.values().copied().chain([f.global])).collect();
+        let c_name = |sym: &str| sym.replace('.', "_");
+        for g in used.iter().map(|&i| &self.globals[i]) {
+            let name = c_name(&g.sym);
+            let label = if name == g.sym { String::new() } else { format!(" __asm__(\"{}\")", g.sym) };
+            s += &match g.ty.func() {
+                Some(f) => format!("{}{label};\n", low::signature(f, &name, false)),
+                None => format!("extern {}{label};\n", low::variable(&name, &g.ty)),
+            };
+        }
+        s += "\n__asm__(\n";
+        for l in data.lines() {
+            s += &format!("    \"{}\\n\"\n", l.replace('\\', "\\\\").replace('"', "\\\""));
+        }
+        s += "    \".text\");\n";
+        for f in funcs {
+            let mut sig = Func { ret: f.sig.ret.clone(), params: f.sig.params.clone(), ..f.sig };
+            let mut first = String::new();
+            for (n, t) in sig.params.iter_mut().filter(|p| p.1.record().is_some()) {
+                let name = n.clone().unwrap();
+                *n = Some(format!("{name}__value").into());
+                first += &format!("    char *{name} = (char *)&{name}__value;\n");
+                let _ = t;
+            }
+            for (_, name, t, align) in f.body.locals.iter().filter(|l| low::mentions(&f.body.text, &l.1)) {
+                first += &format!("    _Alignas({align}) {};\n", low::variable(name, t));
+            }
+            let mut text = f.body.text.clone();
+            for g in f.body.globals.values().map(|&i| &self.globals[i].sym).filter(|s| s.contains('.')) {
+                text = text.replace(g.as_str(), &c_name(g));
+            }
+            s += &format!("\n{} {{\n{first}{text}}}\n", low::signature(&sig, &self.globals[f.global].sym, true));
+        }
+        s
+    }
+
     fn task(&self, f: &Func2) -> Task {
         let (g, b) = (&self.globals[f.global], &f.body);
         let name = g.sym.clone();
-        let mut p = format!("Function `{name}'\n\n{}", f.source);
-        let (text, arrivals) = convention(g.ty.func().unwrap(), false);
-        let (frame, enter, leave) = self.frame(g.ty.func().unwrap(), b, &arrivals);
+        let mut p = format!("Function `{name}'\n\n{} {{\n{}}}\n", low::signature(&f.sig, &name, true), b.text);
+        let (text, arrivals) = convention(&f.sig, false);
+        let (frame, enter, leave) = self.frame(&f.sig, b, &arrivals);
         let mut section = |title: &str, lines: Vec<String>| {
             if !lines.is_empty() {
                 p += &format!("\n{title}\n{}", lines.concat());
@@ -2359,25 +2876,22 @@ impl Parser {
         section("Stack frame, already set up, with the parameters stored in it:", frame);
         section("Already written around your code:", vec![format!("{name}:\n{enter}.Lbody:\n    # your code, from the first statement on\n.Lreturn:\n{leave}")]);
         let (mut fns, mut vars, mut symbols) = (vec![], vec![], BTreeSet::from([name.clone()]));
-        for (source_name, &i) in &b.globals {
+        for &i in b.globals.values() {
             let u = &self.globals[i];
             symbols.insert(u.sym.clone());
             match u.ty.func() {
                 Some(sig) => {
-                    fns.push(format!("  {};\n", u.ty.decl(&u.sym)));
+                    fns.push(format!("  {};\n", low::signature(sig, &u.sym, false)));
                     if i != f.global && (sig.ret.record().is_some() || sig.params.iter().any(|p| p.1.record().is_some())) {
                         fns.push(convention(sig, true).0.lines().map(|l| format!("    {l}\n")).collect());
                     }
                 }
                 None => {
-                    let alias = if *source_name == u.sym { String::new() } else { format!("  (called `{source_name}' in the source)") };
                     let access = match &*u.ty.k {
-                        K::Array(..) => format!("used as a pointer to its first element: leaq {}(%rip), %reg", u.sym),
-                        K::Rec(_) => format!("its address: leaq {}(%rip), %reg", u.sym),
+                        K::Array(..) | K::Rec(_) => format!("its address: leaq {}(%rip), %reg", u.sym),
                         _ => format!("its value is in memory at {}(%rip)", u.sym),
                     };
-                    vars.push(format!("  {};{alias}  {access}\n", u.ty.decl(&u.sym)));
-                    vars.extend(places(source_name, &u.ty, |o| if o == 0 { format!("{}(%rip)", u.sym) } else { format!("{}+{o}(%rip)", u.sym) }));
+                    vars.push(format!("  {};  {access}\n", low::variable(&u.sym, &u.ty)));
                 }
             }
         }
@@ -2391,16 +2905,15 @@ impl Parser {
         }
         section("String literals, already in memory at these labels:", lines);
         let mut lines = vec![];
-        for (i, (spelling, bytes)) in b.floats.iter().enumerate() {
+        for (i, (spelling, bytes)) in b.floats.iter().filter(|c| low::mentions(&b.text, &c.0)).enumerate() {
             lines.push(format!("  .Lflt{i}: {spelling}  ({})\n", if bytes.len() == 4 { "float" } else { "double" }));
             constants += &format!("    .align {}\n.Lflt{i}:\n{}", bytes.len(), emit_bytes(bytes));
         }
         section("Floating-point constants, already in memory at these labels:", lines);
-        section("Types:", b.typedefs.values().map(|t| format!("  typedef {t};\n")).collect());
-        section("Layouts:", b.records.iter().map(|r| r.describe()).collect());
-        section("Enum constants:", b.enums.iter().filter(|(n, _)| f.source.contains(n.as_str())).map(|(n, v)| format!("  {n} = {v}\n")).collect());
-        section("Pointer arithmetic, bytes per step:", b.steps.iter().map(|(n, v)| format!("  {n} + 1: {v}\n")).collect());
-        section("Sizes in bytes:", b.sizes.iter().map(|(n, v)| format!("  {n}: {v}\n")).collect());
+        section("Structs passed by value:", b.records.iter().map(|t| format!("  {}: {} bytes\n", low::passed(t), t.size().unwrap_or(0))).collect());
+        if b.varargs {
+            section("A va_list is 24 bytes:", vec!["  offset 0: unsigned int gp_offset\n  offset 4: unsigned int fp_offset\n  offset 8: void *overflow_arg_area\n  offset 16: void *reg_save_area\n".into()]);
+        }
         if !constants.is_empty() {
             constants = format!("    .section .rodata\n{constants}");
         }
@@ -2499,46 +3012,30 @@ fn emit_global(g: &Global) -> String {
     s
 }
 
-/// Ready-made addresses for the members of a variable, unless there are too many.
-fn places(name: &str, t: &Ty, at: impl Fn(u64) -> String) -> Vec<String> {
-    let m = members(t);
-    if m.len() > 40 {
+/// Ready-made addresses for the members of a variable that the function uses.
+fn places(source: &str, name: &str, t: &Ty, at: impl Fn(u64) -> String) -> Vec<String> {
+    if low::scalar(t).is_some() {
         return vec![];
     }
-    let bits = |b: Option<(u32, u32)>| b.map_or(String::new(), |(s, w)| format!(" (bit-field: {w} bits from bit {s})"));
-    m.into_iter().map(|(path, off, b)| format!("    {}: {name}{path}{}\n", at(off), bits(b))).collect()
+    let start = format!("{name} + ");
+    let used: BTreeSet<u64> = source
+        .match_indices(&start)
+        .filter(|(i, _)| !source[..*i].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+        .filter_map(|(i, _)| {
+            let rest = &source[i + start.len()..];
+            let n = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            // Elements of arrays of numbers are not counted in bytes.
+            if rest[n..].starts_with(['/', ')', ',']) { rest[..n].parse().ok() } else { None }
+        })
+        .collect();
+    let bytes = low::Addr::variable(name, t).elem.is_none();
+    used.into_iter().filter(|_| bytes).map(|o| format!("    {}: {name} + {o}\n", at(o))).collect()
 }
 
-/// Tokens as text, with the original lines and indentation.
-/// Tokens as text, laid out as in the file. `first` is the number of the first token;
-/// constant expressions are replaced by their values.
-fn source(t: &[CTok], first: usize, folded: &[(usize, usize, String)]) -> String {
-    let mut s = String::new();
-    let mut line = 0;
-    let mut i = 0;
-    while let Some(tok) = t.get(i) {
-        if i > 0 && tok.line != line {
-            s.push('\n');
-            s += &" ".repeat(tok.col as usize);
-        } else if i > 0 && tok.space {
-            s.push(' ');
-        }
-        line = tok.line;
-        if let Some((_, end, value)) = folded.iter().find(|f| f.0 == first + i) {
-            // Not `x--2` or `return32`.
-            if value.starts_with('-') && s.ends_with('-') || s.ends_with(|c: char| c.is_alphanumeric()) {
-                s.push(' ');
-            }
-            s += value;
-            i = end - first;
-            line = t[i - 1].line;
-        } else {
-            s += &tok.text;
-            i += 1;
-        }
-    }
-    s + "\n"
+fn flat_element(t: &Ty) -> &Ty {
+    if let K::Array(e, _) = &*t.k { flat_element(e) } else { t }
 }
+
 fn one_line(t: &[CTok]) -> String {
     t.iter().enumerate().map(|(i, t)| if i > 0 && (t.space || t.kind == Kind::Str) { format!(" {}", t.text) } else { t.text.to_string() }).collect()
 }

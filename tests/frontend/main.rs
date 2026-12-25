@@ -119,9 +119,18 @@ fn hands_out_facts() {
     std::fs::write(d.join("t.c"), source).unwrap();
     let (ok, out, err) = run(&d, VCC, &["--prompts", "t.c"]);
     assert!(ok, "{err}");
-    for want in ["offset 8: long num", "offset 16: char *b", "offset 8: char c[9]  (an array", ": -2.5  (double)", ": 2.5  (double)", "struct v * + 1: 24\n",
-        "  RED = 7\n", "case 9:", "return -2;", "return x- -2 + 32 + 24ul;"] {
-        let times = if want.starts_with("offset") { 2 } else { 1 };
+    for (want, times) in [
+        ("*(void **)(v + 16/*b*/) ? -2.5 : 2.5 + -2.5;", 0),
+        ("*(char **)(v + 16/*b*/) ? -2.5 : 2.5 + -2.5;", 1),
+        (": -2.5  (double)", 1),
+        (": 2.5  (double)", 1),
+        ("return v + 24;", 1),
+        ("case 7:", 1),
+        ("case 9:", 1),
+        ("return -2;", 1),
+        ("return (int)((unsigned long)(x - -2 + 32) + 24ul);", 1),
+        ("return (int)((*(unsigned int *)v & 0x7u) >> 1", 0),
+    ] {
         assert_eq!(out.matches(want).count(), times, "{want}\n{out}");
     }
 }
@@ -164,23 +173,47 @@ fn prompts_hold_the_facts() {
     let p = ok(&d, VCC, &["--prompts", "t.c"]);
     assert!(!p.contains("unused") && !p.contains("#include"), "{p}");
     for want in [
-        "struct stat: 144 bytes, align 8",
-        "offset 48: long st_size",
+        "*(long *)(st + 48/*st_size*/)",
         ".Lstr1: \"%ld\\n\"  (5 bytes)",
         ".Lflt0: 2.5  (double)",
-        "(called `count' in the source)",
+        "(int)((double)count.",
+        "struct two: 16 bytes",
         "f: in %xmm0",
         "t: in %xmm0 and %rdi",
         "movsd %xmm0, -16(%rbp)\n    movq %rdi, -8(%rbp)\n    movsd %xmm1, -24(%rbp)\n    movq %rsi, -32(%rbp)",
         "x: in %xmm1",
         "y: in %rsi",
         "returns bytes 0 to 7 in %xmm0, bytes 8 to 15 in %rax",
-        "int printf(const char *",
-        "-16(%rbp): t, 16 bytes\n    -16(%rbp): t.d\n    -8(%rbp): t.i",
-        "-24(%rbp): x, 8 bytes",
-        "-144(%rbp): st, 144 bytes",
-        "    -96(%rbp): st.st_size",
+        "int printf(char *, ...);",
+        "-16(%rbp): char t[16]\n",
+        "-24(%rbp): double x\n",
+        "-144(%rbp): char st[144]\n",
+        "    -96(%rbp): st + 48\n",
     ] {
         assert!(p.contains(want), "missing {want}\n{p}");
     }
+}
+
+/// The low-level C is still C: compiled by gcc it does the same as the original.
+#[test]
+fn low_level_c_means_the_same() {
+    let d = dir("low");
+    let tests = PathBuf::from(DIR).parent().unwrap().to_path_buf();
+    let programs = ["hello", "mandelbrot", "floats", "brainfuck", "lists", "mix", "numbers", "sort", "bits", "calc", "chess", "lisp"];
+    let mut jobs = vec![("low".to_string(), format!("{DIR}/low.c"))];
+    jobs.extend(programs.iter().map(|p| (p.to_string(), tests.join(format!("{p}.c")).display().to_string())));
+    std::thread::scope(|s| {
+        for (name, source) in &jobs {
+            let d = &d;
+            s.spawn(move || {
+                let (low, a, b) = (format!("{name}.low.c"), format!("{name}.gcc"), format!("./{name}.low"));
+                std::fs::write(d.join(&low), ok(d, VCC, &["--low", source])).unwrap();
+                let flags = "-O1 -std=gnu17 -w -fpermissive -fno-builtin -fno-strict-aliasing -fwrapv -fno-pie -no-pie";
+                let args: Vec<&str> = flags.split(' ').chain([low.as_str(), "-lm", "-o", &b]).collect();
+                ok(d, "gcc", &args);
+                ok(d, "gcc", &["-O1", "-w", "-fwrapv", source, "-lm", "-o", &a]);
+                assert_eq!(run(d, &b, &[]), run(d, &format!("./{a}"), &[]), "{name}: left with, right without low-level C");
+            });
+        }
+    });
 }

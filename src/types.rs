@@ -6,6 +6,7 @@ use std::rc::Rc;
 pub struct Ty {
     pub k: Rc<K>,
     pub konst: bool,
+    pub vol: bool,
 }
 
 pub enum K {
@@ -52,7 +53,7 @@ pub struct Field {
 }
 
 pub fn ty(k: K) -> Ty {
-    Ty { k: Rc::new(k), konst: false }
+    Ty { k: Rc::new(k), konst: false, vol: false }
 }
 fn int(size: u8, signed: bool, rank: u8, name: &'static str) -> Ty {
     ty(K::Int { size, signed, rank, name })
@@ -134,7 +135,7 @@ impl Ty {
         if let K::Func(f) = &*self.k { Some(f) } else { None }
     }
     pub fn unqual(&self) -> Ty {
-        Ty { k: self.k.clone(), konst: false }
+        Ty { k: self.k.clone(), konst: false, vol: false }
     }
 
     /// Compatible, ignoring qualifiers.
@@ -200,35 +201,6 @@ impl Record {
             }
         }
         None
-    }
-
-    /// Size, offsets and how values are passed, as text for the model.
-    pub fn describe(&self) -> String {
-        let body = self.body.borrow();
-        let Some(l) = body.as_ref() else { return format!("{}: incomplete", self.name) };
-        let mut s = format!("{}: {} bytes, align {}\n", self.name, l.size, l.align);
-        l.describe(0, &mut s);
-        s
-    }
-}
-
-impl Layout {
-    /// Members of nameless structs and unions are used like the record's own, so they are listed like them.
-    fn describe(&self, base: u64, s: &mut String) {
-        for f in &self.fields {
-            if let (None, K::Rec(r)) = (&f.name, &*f.ty.k) {
-                if let Some(inner) = r.body.borrow().as_ref() {
-                    inner.describe(base + f.off, s);
-                    continue;
-                }
-            }
-            let (off, decl) = (base + f.off, f.ty.decl(f.name.as_deref().unwrap_or("")));
-            *s += &match f.bits {
-                Some((at, w)) => format!("  offset {off}: {decl} : {w}, bits {at} to {} of the {}-byte unit there\n", at + w - 1, f.ty.size().unwrap_or(0)),
-                None if matches!(*f.ty.k, K::Array(..)) => format!("  offset {off}: {decl}  (an array: its value is its address, leaq)\n"),
-                None => format!("  offset {off}: {decl}\n"),
-            };
-        }
     }
 }
 
@@ -374,20 +346,12 @@ pub fn convention(f: &Func, caller: bool) -> (String, Vec<Arrival>) {
     (out, arrivals)
 }
 
-/// The members of a struct or union, down to the innermost: path, offset, bits.
-pub fn members(t: &Ty) -> Vec<(String, u64, Option<(u32, u32)>)> {
-    if let K::Array(e, Some(1)) = &*t.k {
-        return members(e);
+/// Bytes that hold values, without padding; None if a bit-field shares its unit.
+pub fn payload(t: &Ty) -> Option<u64> {
+    match &*t.k {
+        K::Array(e, n) => Some(payload(e)? * (*n)?),
+        K::Rec(r) if r.union => t.size(),
+        K::Rec(r) => r.body.borrow().as_ref()?.fields.iter().map(|f| if f.bits.is_some() { None } else { payload(&f.ty) }).sum(),
+        _ => t.size(),
     }
-    let Some(r) = t.record() else { return vec![] };
-    let body = r.body.borrow();
-    let mut out = vec![];
-    for f in body.iter().flat_map(|l| &l.fields) {
-        let path = f.name.as_ref().map_or(String::new(), |n| format!(".{n}"));
-        if f.name.is_some() {
-            out.push((path.clone(), f.off, f.bits));
-        }
-        out.extend(members(&f.ty).into_iter().map(|(p, o, b)| (path.clone() + &p, f.off + o, b)));
-    }
-    out
 }
