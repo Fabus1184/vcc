@@ -133,7 +133,9 @@ fn proofreads() {
 fn asks_again_when_cut_off() {
     let r = vcc("cutoff", &[], &[CUT_OFF, "", &returns(0)]);
     assert!(r.ok && r.asked.len() == 3, "{}", r.stderr);
-    assert!(r.asked[0].contains("32000") && r.asked[1].contains("128000"));
+    let limit = |i: usize| serde_json::from_str::<serde_json::Value>(&r.asked[i]).unwrap()["max_tokens"].as_u64().unwrap();
+    // Six lines of C.
+    assert_eq!((limit(0), limit(1), limit(2)), (11_000, 44_000, 44_000));
     let r = vcc("cutoff-giveup", &[], &[CUT_OFF; 4]);
     assert!(!r.ok && r.stderr.contains("ran out of output tokens"), "{}", r.stderr);
 }
@@ -160,6 +162,17 @@ fn logs() {
     let all = run("trace");
     assert!(all.contains("asking waited") && all.contains("question:\n") && all.contains("answer:\n") && !all.contains("fake-key"), "{all}");
     assert!(!run("vcc::job=debug").contains("answered") && run("a=b=c").contains("VCC_LOG=a=b=c"));
+}
+
+/// A step of a pointer in memory must not look like a step of what it points to.
+#[test]
+fn steps_the_pointer() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("retry").join("step");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.c"), "struct s { long n; char *p; };\nint f(struct s *z) { return *z->p++; }\nint g(char **s) { return *--*s; }\n").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_vcc")).args(["--prompts", "main.c"]).current_dir(&dir).output().unwrap();
+    let out = String::from_utf8(o.stdout).unwrap();
+    assert!(!out.contains("++") && !out.contains("--*") && out.contains("+= 1) - 1") && out.contains("-= 1)"), "{out}");
 }
 
 /// Answers in pieces, from both kinds of API; broken and silent ones are asked for again.

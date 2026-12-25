@@ -25,6 +25,8 @@ pub struct Task {
     pub global: bool,
     /// What the model gets to read.
     pub prompt: String,
+    /// Length of the low-level C in it.
+    pub lines: usize,
     /// Assembly around the model's: the frame with all parameters stored, and the way out.
     pub enter: String,
     pub leave: String,
@@ -2125,14 +2127,13 @@ impl Parser {
                 return self.err_at(at, "arithmetic on a pointer to an incomplete type");
             }
             let size = t.size().unwrap_or(1) as i64;
-            if size != 1 {
-                let code = format!("{} {}= {size}", lv.0, &op[..1]);
-                let mut to = Addr::new((code.clone(), low::ASSIGN));
-                if after {
-                    to.off = if op == "++" { -size } else { size };
-                }
-                return Ok(Ex { effect: Some(code), ..result.addr(to) });
+            // Never p++: in *p++ it is easily taken for a step of what p points to.
+            let code = format!("{} {}= {size}", lv.0, &op[..1]);
+            let mut to = Addr::new((code.clone(), low::ASSIGN));
+            if after {
+                to.off = if op == "++" { -size } else { size };
             }
+            return Ok(Ex { effect: Some(code), ..result.addr(to) });
         }
         Ok(result.low(if after { (format!("{}{op}", low::paren(&lv, low::POST)), low::POST) } else { (format!("{op}{}", low::paren(&lv, low::UNARY)), low::UNARY) }))
     }
@@ -3041,7 +3042,7 @@ impl Parser {
         if !constants.is_empty() {
             constants = format!("    .section .rodata\n{constants}");
         }
-        Task { name, global: !g.is_static, prompt: p, enter, leave, constants, symbols }
+        Task { name, global: !g.is_static, prompt: p, lines: c.lines().count() + 2, enter, leave, constants, symbols }
     }
 }
 

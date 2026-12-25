@@ -10,12 +10,18 @@ type Res<T> = Result<T, String>;
 
 pub const MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
 pub const SYSTEM: &str = include_str!("prompt.txt");
-/// Output tokens, thinking included. OpenRouter sets credit aside for all of them while a
-/// call runs, so the large budget is only for answers that did not fit into the small one.
-const BUDGET: u32 = 32_000;
-const LARGE_BUDGET: u32 = 128_000;
-/// Questions with more characters get the large budget at once.
-const LONG: usize = 20_000;
+/// Output tokens a call may use, thinking included: for every call, and for every line of C.
+/// Usual are 50 per line, and 200 are the most seen. OpenRouter sets credit aside for all of
+/// them while a call runs, and a small limit soon stops a model that thinks in circles.
+const TOKENS: u32 = 8_000;
+const TOKENS_PER_LINE: u32 = 500;
+/// More than this no model writes.
+const MOST_TOKENS: u32 = 128_000;
+
+pub fn budget(lines: usize) -> u32 {
+    (TOKENS + TOKENS_PER_LINE.saturating_mul(lines as u32)).min(MOST_TOKENS)
+}
+
 /// Longest pause in seconds before trying to reach the API again; the first is 1, then they double.
 const PATIENCE: u64 = 32;
 
@@ -277,14 +283,14 @@ pub struct Chat {
     /// The model's thinking, by the index of the message it led to.
     pub thoughts: Vec<(usize, String)>,
     pub usage: Usage,
-    /// Whether an answer was longer than the usual budget.
-    pub cut_off: bool,
+    /// Output tokens per call; more after an answer that did not fit.
+    pub budget: u32,
 }
 
 impl Chat {
     /// A new conversation with the same model.
     pub fn fresh(&self) -> Chat {
-        Chat { model: self.model.clone(), effort: self.effort.clone(), key: self.key.clone(), messages: vec![], thoughts: vec![], usage: Usage::default(), cut_off: false }
+        Chat { model: self.model.clone(), effort: self.effort.clone(), key: self.key.clone(), messages: vec![], thoughts: vec![], usage: Usage::default(), budget: self.budget }
     }
 
     pub fn say(&mut self, role: &str, text: &str) {
@@ -303,16 +309,10 @@ impl Chat {
         out
     }
 
-    /// Whether the answer will hardly fit into the usual budget.
-    fn is_long(&self) -> bool {
-        self.messages.iter().filter(|m| m["role"] == "user").any(|m| m["content"].as_str().is_some_and(|c| c.len() > LONG))
-    }
-
     /// One model call. Its cost counts even if the answer is useless.
     pub fn ask(&mut self) -> Res<String> {
         let claude = is_claude(&self.model);
         let provider = if claude { "Anthropic" } else { "OpenRouter" };
-        let budget = if self.cut_off || self.is_long() { LARGE_BUDGET } else { BUDGET };
         // $VCC_API points the tests at a fake server.
         let url = std::env::var("VCC_API").unwrap_or(if claude { ANTHROPIC } else { OPENROUTER }.into());
         let (headers, body) = if claude {
@@ -321,7 +321,7 @@ impl Chat {
                 "model": self.model,
                 "system": system.iter().filter_map(|m| m["content"].as_str()).collect::<String>(),
                 "messages": messages,
-                "max_tokens": budget,
+                "max_tokens": self.budget,
                 "stream": true,
             });
             if self.effort == "none" {
@@ -335,7 +335,7 @@ impl Chat {
             let body = json!({
                 "model": self.model,
                 "messages": self.messages,
-                "max_tokens": budget,
+                "max_tokens": self.budget,
                 "reasoning": {"effort": self.effort},
                 "usage": {"include": true},
                 "stream": true,
@@ -348,7 +348,7 @@ impl Chat {
         let (status, reply) = loop {
             let queued = Instant::now();
             Gate::enter();
-            debug!(waited = tenths(queued.elapsed()), "asking");
+            debug!(waited = tenths(queued.elapsed()), max_tokens = self.budget, "asking");
             let answer = stream(url.clone(), headers.clone(), body.clone());
             // Too many requests, too much credit set aside for running ones, an overloaded
             // provider or network: come back later.
@@ -401,7 +401,7 @@ impl Chat {
         }
         // Half an answer is no use, also not as part of the conversation.
         if end == "length" || end == "max_tokens" {
-            self.cut_off = true;
+            self.budget = self.budget.saturating_mul(4).min(MOST_TOKENS);
             return Err(OUT_OF_TOKENS.into());
         }
         if content.trim().is_empty() {
