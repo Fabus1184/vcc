@@ -9,7 +9,7 @@
 ![Correctness](https://img.shields.io/badge/correct-usually-d29922)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3fb950)](LICENSE)
 
-<img src="docs/demo.svg" alt="Terminal session: vcc compiles hello.c, points at an error in bad.c and compiles calc.c" width="780">
+<img src="docs/demo.svg" alt="Left: the C source of mandelbrot.c. Right: vcc compiles it and the program draws the Mandelbrot set." width="880">
 
 </div>
 
