@@ -20,6 +20,7 @@
 - ☁️ **Cloud-native** code generation.
 - 🧠 **Understands your variable names.** gcc could never.
 - 🎨 **Artisanal binaries.** No two builds are quite the same.
+- 🐛 **Makes development more interesting.** Now the compiler can introduce bugs too.
 - 🩹 **Self-healing.** Assembler errors and failed `--test` runs go back to the model.
 - 📈 **Gets better without updates.** Just pass a smarter `--model`.
 - 🚀 **Supports `-O3`.** By asking nicely.
@@ -41,30 +42,34 @@ Needs x86-64 Linux and an [OpenRouter](https://openrouter.ai) key. [Build it](CO
 
 <img src="docs/how.svg" alt="foo.c goes through the preprocessor, type checker, language model, assembler and linker to a.out. Assembler errors go back to the language model." width="880">
 
-Everything with one right answer is computed. The rest is vibes. `vcc --prompts foo.c` shows what the model gets to see.
+Everything with one right answer is computed. The rest is vibes. The model gets low-level C,
+where structs and constants are resolved already: `node->next = head` becomes
+`*(void **)(node + 8/*next*/) = head`. `vcc --low foo.c` shows it, and `--prompts` the whole question.
 
 ## Does it work?
 
-Surprisingly often. Correct builds out of 10, with DeepSeek V4.1 Flash:
+Surprisingly often. Ten builds each, half with `-O0` and half with `-O2`, by DeepSeek V4.1 Flash:
 
-| | Functions | `-O0` | `-O2` |
-|---|---:|---:|---:|
-| [`hello`](tests/hello.c) | 1 | 10 | 10 |
-| [`mandelbrot`](tests/mandelbrot.c) | 2 | 10 | 9 |
-| [`floats`](tests/floats.c): Newton's method, conversions | 2 | 10 | 10 |
-| [`brainfuck`](tests/brainfuck.c): an interpreter | 2 | 10 | 10 |
-| [`lists`](tests/lists.c): linked list, `qsort` | 3 | 10 | 10 |
-| [`mix`](tests/mix.c): recursion, structs, strings | 3 | 10 | 10 |
-| [`numbers`](tests/numbers.c): primes, 50!, linear equations | 6 | 7 | 10 |
-| [`sort`](tests/sort.c): four sorting algorithms | 7 | 5 | 9 |
-| [`bits`](tests/bits.c): SHA-256, float matrices | 7 | 7 | 9 |
-| [`calc`](tests/calc.c): parser, hash table | 13 | 9 | 9 |
-| [`chess`](tests/chess.c): move generator | 13 | 6 | 9 |
-| [`lisp`](tests/lisp.c): interpreter with closures | 31 | 7 | 8 |
+| | Functions | Right | Cost | Time | |
+|---|---:|---:|---:|---:|---|
+| [`hello`](tests/hello.c) | 1 | 10/10 | $0.00005 | 2 s | |
+| [`mandelbrot`](tests/mandelbrot.c) | 2 | 10/10 | $0.00055 | 12 s | |
+| [`floats`](tests/floats.c): Newton's method, conversions | 2 | 10/10 | $0.00066 | 15 s | |
+| [`brainfuck`](tests/brainfuck.c): an interpreter | 2 | 10/10 | $0.00049 | 17 s | |
+| [`lists`](tests/lists.c): linked list, `qsort` | 3 | 10/10 | $0.00056 | 13 s | |
+| [`mix`](tests/mix.c): recursion, structs, strings | 3 | 10/10 | $0.00087 | 23 s | |
+| [`numbers`](tests/numbers.c): primes, 50!, linear equations | 6 | 10/10 | $0.0030 | 32 s | |
+| [`sort`](tests/sort.c): four sorting algorithms | 7 | 10/10 | $0.0020 | 18 s | |
+| [`bits`](tests/bits.c): SHA-256, float matrices | 7 | 9/10 | $0.0030 | 34 s | |
+| [`calc`](tests/calc.c): parser, hash table | 13 | 9/10 | $0.0033 | 25 s | |
+| [`chess`](tests/chess.c): move generator | 13 | 9/10 | $0.0056 | 39 s | |
+| [`lisp`](tests/lisp.c): interpreter with closures | 31 | 7/10 | $0.0050 | 26 s | |
+| [cJSON](https://github.com/DaveGamble/cJSON), unmodified | 114 | 3/5 | $0.023 | 41 s | 🐛 the other two crash |
+| [Lua 5.4](https://www.lua.org), unmodified | 1,055 | it runs | $0.28 | 10 min | 🐛 has bugs |
 
-**It also compiled Lua 5.4.** All of it: 1,055 functions, for about $0.28. Closures, coroutines and
-the garbage collector work. The fine print: some files needed several tries, the good functions were
-picked by comparing with gcc, and there are bugs left. `5 << 3` can be `0`, and `-0.0` prints as `0.0`.
+Lua took several tries for some files, and the good functions were picked by comparing with gcc.
+Closures, coroutines and the garbage collector work. But `a << b` can shift the wrong way, and
+`-0.0` prints as `0.0`.
 
 The prompt was improved on these programs, so your own code may do worse. Do not ship this.
 
@@ -82,6 +87,7 @@ usage: vcc [options] file...
                 if it fails, its output goes back to the model
   -v            show the errors that are sent back to the model
   --prompts     show what the model would be asked, without asking it
+  --low         show the low-level C it gets to read
   --cache       reuse functions accepted in earlier --cache builds, and keep new ones
   --chat        show the exact conversation with the model
   --model ID    OpenRouter model (or $VCC_MODEL)
