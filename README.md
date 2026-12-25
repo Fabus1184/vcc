@@ -53,19 +53,19 @@ Surprisingly often. Every build is one `vcc` call with `claude-haiku-5-5`, no ch
 
 | | Functions | Right | Cost | Time | |
 |---|---:|---:|---:|---:|---|
-| [`hello`](tests/hello.c) | 1 | 10/10 | $0.00039 | 2 s | |
-| [`mandelbrot`](tests/mandelbrot.c) | 2 | 10/10 | $0.0032 | 13 s | |
-| [`floats`](tests/floats.c): Newton's method, conversions | 2 | 10/10 | $0.0033 | 15 s | |
-| [`brainfuck`](tests/brainfuck.c): an interpreter | 2 | 10/10 | $0.0026 | 16 s | |
-| [`lists`](tests/lists.c): linked list, `qsort` | 3 | 10/10 | $0.0041 | 16 s | |
-| [`mix`](tests/mix.c): recursion, structs, strings | 3 | 10/10 | $0.0043 | 16 s | |
-| [`numbers`](tests/numbers.c): primes, 50!, linear equations | 6 | 9/10 | $0.016 | 31 s | |
-| [`sort`](tests/sort.c): four sorting algorithms | 7 | 9/10 | $0.014 | 23 s | |
-| [`bits`](tests/bits.c): SHA-256, float matrices | 7 | 9/10 | $0.018 | 44 s | |
-| [`calc`](tests/calc.c): parser, hash table | 13 | 10/10 | $0.020 | 25 s | |
-| [`chess`](tests/chess.c): move generator | 13 | 8/10 | $0.029 | 40 s | |
-| [`lisp`](tests/lisp.c): interpreter with closures | 31 | 10/10 | $0.036 | 37 s | |
-| [cJSON](https://github.com/DaveGamble/cJSON), unmodified | 114 | 4/5 | $0.16 | 130 s | 🐛 crashes |
+| [`hello`](tests/hello.c) | 1 | 10/10 | $0.00039 | 3 s | |
+| [`mandelbrot`](tests/mandelbrot.c) | 2 | 10/10 | $0.0031 | 12 s | |
+| [`floats`](tests/floats.c): Newton's method, conversions | 2 | 10/10 | $0.0031 | 14 s | |
+| [`brainfuck`](tests/brainfuck.c): an interpreter | 2 | 10/10 | $0.0029 | 17 s | |
+| [`lists`](tests/lists.c): linked list, `qsort` | 3 | 10/10 | $0.0045 | 19 s | |
+| [`mix`](tests/mix.c): recursion, structs, strings | 3 | 10/10 | $0.0041 | 16 s | |
+| [`numbers`](tests/numbers.c): primes, 50!, linear equations | 6 | 10/10 | $0.015 | 31 s | |
+| [`sort`](tests/sort.c): four sorting algorithms | 7 | 10/10 | $0.014 | 22 s | |
+| [`bits`](tests/bits.c): SHA-256, float matrices | 7 | 9/10 | $0.017 | 41 s | |
+| [`calc`](tests/calc.c): parser, hash table | 13 | 10/10 | $0.020 | 33 s | |
+| [`chess`](tests/chess.c): move generator | 13 | 10/10 | $0.030 | 50 s | |
+| [`lisp`](tests/lisp.c): interpreter with closures | 31 | 10/10 | $0.036 | 44 s | |
+| [cJSON](https://github.com/DaveGamble/cJSON), unmodified | 114 | 3/5 | $0.17 | 195 s | 🐛 crashes |
 | [Lua 5.4](https://www.lua.org), unmodified | 1,055 | 0/1 | $1.68 | 15 min | 🐛 crashes |
 
 The prompt was improved on these programs, so your own code may do worse. Do not ship this.
