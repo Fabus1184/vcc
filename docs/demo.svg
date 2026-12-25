@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 387" width="780" height="387" role="img" aria-label="Terminal session: vcc compiles hello.c, reports an error in bad.c and compiles brainfuck.c">
+<style>text{font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;white-space:pre}.l{animation:a .01s backwards}@keyframes a{from{opacity:0}}@media(prefers-reduced-motion:reduce){.l{animation:none}}</style>
+<rect x=".5" y=".5" width="779" height="386" rx="8" fill="#0d1117" stroke="#30363d"/>
+<circle cx="20" cy="20" r="6" fill="#ff5f56"/><circle cx="40" cy="20" r="6" fill="#ffbd2e"/><circle cx="60" cy="20" r="6" fill="#27c93f"/>
+<text class="l" xml:space="preserve" x="20" y="60" fill="#e6edf3" style="animation-delay:0.4s"><tspan fill="#3fb950">$</tspan> vcc hello.c -o hello</text>
+<text class="l" xml:space="preserve" x="20" y="81" fill="#8b949e" style="animation-delay:1.4s">vcc: hello.c: 1 function, 1 model call, 798 tokens in, 47 out, $0.00002</text>
+<text class="l" xml:space="preserve" x="20" y="102" fill="#8b949e" style="animation-delay:1.4s">vcc: this build 1.0s and $0.00002, all builds so far $0.31221 (1411 calls)</text>
+<text class="l" xml:space="preserve" x="20" y="123" fill="#e6edf3" style="animation-delay:2.2s"><tspan fill="#3fb950">$</tspan> ./hello</text>
+<text class="l" xml:space="preserve" x="20" y="144" fill="#a5d6ff" style="animation-delay:2.5s">Hello, vibes!</text>
+<text class="l" xml:space="preserve" x="20" y="186" fill="#e6edf3" style="animation-delay:3.5s"><tspan fill="#3fb950">$</tspan> vcc bad.c</text>
+<text class="l" xml:space="preserve" x="20" y="207" fill="#ff7b72" style="animation-delay:3.7s">vcc: error: bad.c:3: error: `m&#x27; is not declared</text>
+<text class="l" xml:space="preserve" x="20" y="228" fill="#a5d6ff" style="animation-delay:3.7s">    return m + n;</text>
+<text class="l" xml:space="preserve" x="20" y="270" fill="#e6edf3" style="animation-delay:4.9s"><tspan fill="#3fb950">$</tspan> vcc brainfuck.c -o brainfuck</text>
+<text class="l" xml:space="preserve" x="20" y="291" fill="#8b949e" style="animation-delay:6.9s">vcc: brainfuck.c: 2 functions, 2 model calls, 1926 tokens in, 5095 out, $0.00054</text>
+<text class="l" xml:space="preserve" x="20" y="312" fill="#8b949e" style="animation-delay:6.9s">vcc: this build 17.6s and $0.00054, all builds so far $0.31520 (1426 calls)</text>
+<text class="l" xml:space="preserve" x="20" y="333" fill="#e6edf3" style="animation-delay:7.7s"><tspan fill="#3fb950">$</tspan> ./brainfuck</text>
+<text class="l" xml:space="preserve" x="20" y="354" fill="#a5d6ff" style="animation-delay:8.0s">Hello World!</text>
+</svg>

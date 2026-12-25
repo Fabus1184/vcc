@@ -2,7 +2,7 @@
 name = "vcc"
 version = "0.2.0"
 edition = "2021"
-description = "The vibe C compiler: a real toolchain with an LLM where the compiler should be"
+description = "The vibe C compiler: a real toolchain with an LLM where the code generator should be"
 
 [dependencies]
 serde_json = "1"
