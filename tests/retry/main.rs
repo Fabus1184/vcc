@@ -209,6 +209,21 @@ fn steps_the_pointer() {
     assert!(!out.contains("++") && !out.contains("--*") && out.contains("+= 1) - 1") && out.contains("-= 1)"), "{out}");
 }
 
+/// All of it: closing a connection with something unread can lose the answer.
+fn read_request(c: &mut impl BufRead) {
+    let mut len = 0;
+    loop {
+        let mut l = String::new();
+        if c.read_line(&mut l).unwrap_or(0) == 0 || l.trim().is_empty() {
+            break;
+        }
+        if let Some(n) = l.to_lowercase().strip_prefix("content-length:") {
+            len = n.trim().parse().unwrap();
+        }
+    }
+    c.read_exact(&mut vec![0; len]).unwrap();
+}
+
 /// Answers in pieces, from both kinds of API; broken and silent ones are asked for again.
 #[test]
 fn streams() {
@@ -221,6 +236,7 @@ fn streams() {
         ("whole", "some/model", vec![(whole.as_str(), 0)], "7 tokens in, 3 out"),
         ("broken", "some/model", vec![(openrouter, 0), (&whole, 0)], "for $0.25"),
         ("silent", "some/model", vec![(openrouter, 4), (&whole, 0)], "for $0.25"),
+        ("empty", "some/model", vec![("", 0), (&whole, 0)], "for $0.25"),
         ("claude", "claude-haiku-5-5", vec![(overloaded, 0), (claude, 0)], "for $0.002"),
     ] {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("retry").join(format!("stream-{name}"));
@@ -233,7 +249,7 @@ fn streams() {
             for (answer, silence) in answers {
                 let mut c = server.accept().unwrap().0;
                 std::thread::spawn(move || {
-                    let _ = c.read(&mut [0; 100_000]);
+                    read_request(&mut BufReader::new(&c));
                     write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{answer}").unwrap();
                     std::thread::sleep(std::time::Duration::from_secs(silence));
                 });
@@ -262,20 +278,7 @@ fn finds_the_providers_limit() {
             let (running, refused) = (running.clone(), count.clone());
             std::thread::spawn(move || {
                 let mut c = BufReader::new(c.unwrap());
-                let mut len = 0;
-                loop {
-                    let mut l = String::new();
-                    if c.read_line(&mut l).unwrap_or(0) == 0 {
-                        return;
-                    }
-                    if let Some(n) = l.to_lowercase().strip_prefix("content-length:") {
-                        len = n.trim().parse().unwrap();
-                    }
-                    if l.trim().is_empty() {
-                        break;
-                    }
-                }
-                c.read_exact(&mut vec![0; len]).unwrap();
+                read_request(&mut c);
                 let ok = running.fetch_add(1, SeqCst) < 2;
                 if ok {
                     std::thread::sleep(std::time::Duration::from_millis(60));
@@ -339,6 +342,19 @@ fn starts_over_when_stuck() {
     let good = returns(0);
     let r = vcc("stuck", &[], &[bad, bad, bad, bad, &good]);
     assert!(r.ok && r.asked[3].contains("frob") && !r.asked[4].contains("frob"), "{}", r.stderr);
+}
+
+/// Answers that did not fit leave the proofreader something to do.
+#[test]
+fn proofreads_late_answers() {
+    let r = vcc("proofread-late", &[], &[CUT_OFF, CUT_OFF, CUT_OFF, &returns(1), "returns 1, not 0", &returns(0), "correct"]);
+    assert!(r.ok && r.asked.len() == 7, "{}", r.stderr);
+    assert!(Command::new(r.dir.join("prog")).status().unwrap().success());
+    // 11,000 tokens, 44,000, 128,000, and then the same without thinking, but not for the proofreader.
+    let q: Vec<serde_json::Value> = r.asked.iter().map(|a| serde_json::from_str(a).unwrap()).collect();
+    let limits: Vec<u64> = q.iter().map(|q| q["max_tokens"].as_u64().unwrap()).collect();
+    assert_eq!(limits[..4], [11_000, 44_000, 128_000, 128_000]);
+    assert!(q[2]["reasoning"] == q[0]["reasoning"] && q[3]["reasoning"] != q[0]["reasoning"] && q[4]["reasoning"] == q[0]["reasoning"], "{} {}", q[0]["reasoning"], q[3]["reasoning"]);
 }
 
 /// One function that fails does not make the others cost again.

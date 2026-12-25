@@ -184,6 +184,9 @@ fn stream(url: String, headers: Vec<(&'static str, String)>, body: Value) -> Res
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    if status == 0 {
+        return Err("could not read the reply: it is empty".into());
+    }
     match pieces.whole()? {
         // It had begun to answer before it turned out to be too busy.
         Some(v) if v["error"]["type"] == "overloaded_error" => Ok((529, v.to_string())),
@@ -285,12 +288,14 @@ pub struct Chat {
     pub usage: Usage,
     /// Output tokens per call; more after an answer that did not fit.
     pub budget: u32,
+    /// Whether to answer without thinking, whatever the effort.
+    pub hasty: bool,
 }
 
 impl Chat {
     /// A new conversation, perhaps with another model.
     pub fn fresh(&self, model: &str) -> Res<Chat> {
-        Ok(Chat { model: model.into(), effort: self.effort.clone(), key: api_key(model)?, messages: vec![], thoughts: vec![], usage: Usage::default(), budget: self.budget })
+        Ok(Chat { model: model.into(), effort: self.effort.clone(), key: api_key(model)?, messages: vec![], thoughts: vec![], usage: Usage::default(), budget: self.budget, hasty: false })
     }
 
     pub fn say(&mut self, role: &str, text: &str) {
@@ -312,6 +317,7 @@ impl Chat {
     /// One model call. Its cost counts even if the answer is useless.
     pub fn ask(&mut self) -> Res<String> {
         let claude = is_claude(&self.model);
+        let effort = if self.hasty { "none" } else { self.effort.as_str() };
         let provider = if claude { "Anthropic" } else { "OpenRouter" };
         // $VCC_API points the tests at a fake server.
         let url = std::env::var("VCC_API").unwrap_or(if claude { ANTHROPIC } else { OPENROUTER }.into());
@@ -324,11 +330,11 @@ impl Chat {
                 "max_tokens": self.budget,
                 "stream": true,
             });
-            if self.effort == "none" {
+            if effort == "none" {
                 body["thinking"] = json!({"type": "disabled"});
             } else {
                 body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
-                body["output_config"] = json!({"effort": self.effort});
+                body["output_config"] = json!({"effort": effort});
             }
             (vec![("x-api-key", self.key.clone()), ("anthropic-version", "2023-06-01".into())], body)
         } else {
@@ -336,7 +342,7 @@ impl Chat {
                 "model": self.model,
                 "messages": self.messages,
                 "max_tokens": self.budget,
-                "reasoning": {"effort": self.effort},
+                "reasoning": {"effort": effort},
                 "usage": {"include": true},
                 "stream": true,
             });
@@ -348,7 +354,7 @@ impl Chat {
         let (status, reply) = loop {
             let queued = Instant::now();
             Gate::enter();
-            debug!(waited = tenths(queued.elapsed()), max_tokens = self.budget, "asking");
+            debug!(waited = tenths(queued.elapsed()), max_tokens = self.budget, effort, "asking");
             let answer = stream(url.clone(), headers.clone(), body.clone());
             // Too many requests, too much credit set aside for running ones, an overloaded
             // provider or network: come back later.
@@ -401,6 +407,8 @@ impl Chat {
         }
         // Half an answer is no use, also not as part of the conversation.
         if end == "length" || end == "max_tokens" {
+            // Thinking again would only use up the largest budget again.
+            self.hasty = self.budget == MOST_TOKENS;
             self.budget = self.budget.saturating_mul(4).min(MOST_TOKENS);
             return Err(OUT_OF_TOKENS.into());
         }

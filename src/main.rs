@@ -207,6 +207,7 @@ fn build(o: &Opts, units: &mut Vec<Unit>, jobs: &mut Vec<Job>) -> Res<()> {
                 thoughts: vec![],
                 usage: Default::default(),
                 budget: llm::budget(task.lines),
+                hasty: false,
             };
             jobs.push(Job::new(f, task, chat, o.verbose, proofreader.clone()));
         }

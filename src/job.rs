@@ -74,9 +74,12 @@ impl Job {
 
     /// Ask until the assembler accepts the answer.
     fn converse(&mut self, may_keep: bool) -> Res<()> {
-        let mut tries = 0;
+        // Useless answers in a row, and objections of the proofreader. They are counted apart, or
+        // code that came late would go without proofreading.
+        let (mut tries, mut objections, mut attempt) = (0, 0, 0);
         loop {
-            let call = info_span!("write", attempt = tries + 1);
+            attempt += 1;
+            let call = info_span!("write", attempt);
             let reply = match call.in_scope(|| self.chat.ask()) {
                 Ok(r) => r,
                 Err(e) if tries < RETRIES && [llm::OUT_OF_TOKENS, llm::NOTHING].contains(&e.as_str()) => {
@@ -110,10 +113,11 @@ impl Job {
                     self.cached = false;
                     (self.reply, self.asm) = (reply, asm);
                     // After --test the test decides.
-                    let mistakes = if self.proofreader.is_some() && !may_keep && tries < RETRIES { self.mistakes() } else { None };
+                    let mistakes = if self.proofreader.is_some() && !may_keep && objections < RETRIES { self.mistakes() } else { None };
                     let Some(m) = mistakes else { return Ok(()) };
                     info!(remarks = m.lines().count(), "the proofreader objects");
                     self.complain(&format!("A proofreader compared your code with the C and says:\n{m}\n\nAnswer with your complete corrected code, or with your code as it was where the proofreader is wrong."));
+                    (tries, objections) = (0, objections + 1);
                 }
                 // Better the code that was only suspected.
                 Err(e) if tries == RETRIES && !self.asm.is_empty() && !may_keep => {
@@ -126,10 +130,10 @@ impl Job {
                 }
                 Err(e) => {
                     info!(errors = e.lines().count(), first = e.lines().next(), "the assembler objects");
-                    self.complain(&format!("The assembler rejected this:\n{e}\n\nAnswer with your complete corrected code."))
+                    self.complain(&format!("The assembler rejected this:\n{e}\n\nAnswer with your complete corrected code."));
+                    tries += 1;
                 }
             }
-            tries += 1;
         }
     }
 
