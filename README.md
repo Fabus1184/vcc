@@ -2,7 +2,7 @@
 
 # vcc ✨
 
-**A C compiler with a language model as its code generator.**
+**The vibe C compiler.** A real toolchain with a language model as its code generator.
 
 [![CI](https://github.com/Fabus1184/vcc/actions/workflows/ci.yml/badge.svg)](https://github.com/Fabus1184/vcc/actions/workflows/ci.yml)
 ![Target](https://img.shields.io/badge/target-x86--64_Linux-2f6feb)
