@@ -94,6 +94,8 @@ struct Body {
     enums: BTreeMap<String, i64>,
     globals: BTreeMap<String, usize>,
     sizes: Vec<(String, u64)>,
+    /// How far pointer arithmetic moves, by type.
+    steps: BTreeMap<String, u64>,
     labels: HashSet<Rc<str>>,
     gotos: Vec<(Rc<str>, usize)>,
     /// What needs space in the stack frame, and the token that declares it.
@@ -405,6 +407,13 @@ impl Parser {
                 self.note_members(r);
             }
             _ => {}
+        }
+    }
+    /// Remember that a pointer to this type is calculated with.
+    fn note_step(&mut self, t: &Ty) {
+        self.note(t);
+        if let (Some(size @ 2..), Some(b)) = (t.size(), self.recording()) {
+            b.steps.insert(t.unqual().decl("*"), size);
         }
     }
     fn note_members(&mut self, r: &Record) {
@@ -1370,7 +1379,7 @@ impl Parser {
             let step = |t: &Ty| if t.is_void() || t.func().is_some() { Some(1) } else { t.size() };
             let (p, n, pt) = match (&lp, &rp, op) {
                 (Some(a), Some(b), "-") if a.compat(b) => {
-                    self.note(a);
+                    self.note_step(a);
                     let (Some(size), v) = (step(a), (&l.v, &r.v)) else { return bad(self) };
                     let v = match v {
                         (Some(Val::A(s, x)), Some(Val::A(t, y))) if s == t && size > 0 => Some(Val::I((x - y) / size as i64)),
@@ -1384,7 +1393,7 @@ impl Parser {
                 _ => return bad(self),
             };
             let Some(size) = step(pt) else { return self.err_at(at, "arithmetic on a pointer to an incomplete type") };
-            self.note(pt);
+            self.note_step(pt);
             let v = match (&p.v, &n.v) {
                 (Some(v), Some(Val::I(n))) => {
                     let d = n.wrapping_mul(size as i64).wrapping_mul(if op == "-" { -1 } else { 1 });
@@ -1619,7 +1628,7 @@ impl Parser {
             if t.size().is_none() && !t.is_void() {
                 return self.err_at(at, "arithmetic on a pointer to an incomplete type");
             }
-            self.note(&t);
+            self.note_step(&t);
         }
         Ok(rvalue(e.ty.unqual(), None))
     }
@@ -2361,6 +2370,7 @@ impl Parser {
         section("Types:", b.typedefs.values().map(|t| format!("  typedef {t};\n")).collect());
         section("Layouts:", b.records.iter().map(|r| r.describe()).collect());
         section("Enum constants:", b.enums.iter().map(|(n, v)| format!("  {n} = {v}\n")).collect());
+        section("Pointer arithmetic, bytes per step:", b.steps.iter().map(|(n, v)| format!("  {n} + 1: {v}\n")).collect());
         section("Sizes in bytes:", b.sizes.iter().map(|(n, v)| format!("  {n}: {v}\n")).collect());
         if !constants.is_empty() {
             constants = format!("    .section .rodata\n{constants}");

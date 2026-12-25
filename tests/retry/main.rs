@@ -46,7 +46,8 @@ fn vcc_on(source: &str, name: &str, args: &[&str], replies: &[&str]) -> Run {
             c.read_exact(&mut body).unwrap();
             send.send(String::from_utf8(body).unwrap()).unwrap();
             let text = reply.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
-            let json = format!("{{\"choices\":[{{\"message\":{{\"content\":\"{text}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5,\"cost\":0.25}}}}");
+            let reason = if reply == CUT_OFF { "length" } else { "stop" };
+            let json = format!("{{\"choices\":[{{\"message\":{{\"content\":\"{text}\"}},\"finish_reason\":\"{reason}\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5,\"cost\":0.25}}}}");
             write!(c.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}", json.len()).unwrap();
         }
     });
@@ -66,6 +67,8 @@ fn vcc_on(source: &str, name: &str, args: &[&str], replies: &[&str]) -> Run {
 fn returns(n: i32) -> String {
     format!(".Lbody: movl ${n}, %eax\n jmp .Lreturn\n")
 }
+/// The fake server stops this answer for its length.
+const CUT_OFF: &str = ".Lbody: mov";
 const HELLO: &str = ".Lbody:\n movl $text, %edi\n call puts\n xorl %eax, %eax\n.section .rodata\ntext: .string \"hi\"\n";
 
 #[test]
@@ -75,6 +78,14 @@ fn assembler_errors_go_back() {
     assert!(r.asked[1].contains("unknown instruction `frob'"));
     assert_eq!(r.asked.len(), 2);
     assert!(r.stderr.contains("for $0.50") && r.stderr.contains("2 model calls") && !r.stderr.contains('\x1b'), "{}", r.stderr);
+}
+
+#[test]
+fn asks_again_when_cut_off() {
+    let r = vcc("cutoff", &[], &[CUT_OFF, "", &returns(0)]);
+    assert!(r.ok && r.asked.len() == 3 && r.asked[0] == r.asked[2], "{}", r.stderr);
+    let r = vcc("cutoff-giveup", &[], &[CUT_OFF; 4]);
+    assert!(!r.ok && r.stderr.contains("ran out of output tokens"), "{}", r.stderr);
 }
 
 #[test]

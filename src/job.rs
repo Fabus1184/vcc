@@ -55,7 +55,17 @@ impl Job {
     fn converse(&mut self, may_keep: bool) -> Res<()> {
         let mut tries = 0;
         loop {
-            let reply = self.chat.ask().or_else(|e| self.fail(&e))?;
+            let reply = match self.chat.ask() {
+                Ok(r) => r,
+                Err(e) if tries < RETRIES && [llm::OUT_OF_TOKENS, llm::NOTHING].contains(&e.as_str()) => {
+                    if self.verbose {
+                        ui::say(&format!("{} {}: asking again about `{}': {e}", ui::err(ui::YELLOW, "↻"), self.file, self.task.name));
+                    }
+                    tries += 1;
+                    continue;
+                }
+                Err(e) => return self.fail(&e),
+            };
             let text = reply.trim();
             if may_keep && text.trim_matches(['`', '.', '\n']).eq_ignore_ascii_case("unchanged") {
                 return Ok(());

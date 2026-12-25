@@ -7,6 +7,11 @@ type Res<T> = Result<T, String>;
 
 pub const MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
 pub const SYSTEM: &str = include_str!("prompt.txt");
+/// Thinking included. Nearly every provider allows this much, and unused tokens cost nothing.
+const MAX_TOKENS: u32 = 128_000;
+/// Errors after which the same question may well be answered.
+pub const OUT_OF_TOKENS: &str = "the model ran out of output tokens";
+pub const NOTHING: &str = "the model returned nothing";
 const API: &str = "https://openrouter.ai/api/v1/chat/completions";
 
 /// $VCC_API points the tests at a fake server.
@@ -89,14 +94,14 @@ impl Chat {
         let body = json!({
             "model": self.model,
             "messages": self.messages,
-            "max_tokens": 32000,
+            "max_tokens": MAX_TOKENS,
             "reasoning": {"effort": self.effort},
             "usage": {"include": true},
         });
         let start = Instant::now();
         let mut response = ureq::post(api())
             .config()
-            .timeout_global(Some(Duration::from_secs(600)))
+            .timeout_global(Some(Duration::from_secs(1800)))
             .http_status_as_error(false)
             .build()
             .header("Authorization", &format!("Bearer {}", self.key))
@@ -122,15 +127,16 @@ impl Chat {
         }
         let choice = &reply["choices"][0];
         let content = choice["message"]["content"].as_str().unwrap_or("").to_string();
+        // Half an answer is no use, also not as part of the conversation.
+        if choice["finish_reason"] == "length" {
+            return Err(OUT_OF_TOKENS.into());
+        }
+        if content.trim().is_empty() {
+            return Err(NOTHING.into());
+        }
         self.say("assistant", &content);
         if let Some(r) = choice["message"]["reasoning"].as_str() {
             self.thoughts.push((self.messages.len() - 1, r.into()));
-        }
-        if choice["finish_reason"] == "length" {
-            return Err("the model ran out of output tokens".into());
-        }
-        if content.trim().is_empty() {
-            return Err("the model returned nothing".into());
         }
         Ok(content)
     }
