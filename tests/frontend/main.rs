@@ -114,7 +114,7 @@ fn hands_out_facts() {
     let source = "struct v { int type; union { long num; struct { char *a, *b; }; char c[9]; }; };\n\
         double f(struct v *v) { return v->b ? -2.5 : 2.5 + -2.5; }\n\
         struct v *g(struct v *v) { return v + 1; }\n\
-        enum { RED = 7, BLUE };\n\
+        enum { RED = 7, BLUE }; struct v made(int); int first(void) { return made(3).type; }\n\
         int h(int x) { switch (x) { case RED: return -(1)-1; case BLUE + 1: return x-(-(1)-1) + (1 << 4) * 2 + sizeof(struct v); } return 0; }\n";
     std::fs::write(d.join("t.c"), source).unwrap();
     let (ok, out, err) = run(&d, VCC, &["--prompts", "t.c"]);
@@ -128,6 +128,7 @@ fn hands_out_facts() {
         ("case 7:", 1),
         ("case 9:", 1),
         ("return -2;", 1),
+        ("    *(struct v *)tmp = made(3);\n    return *(int *)tmp;\n", 1),
         ("return (int)((unsigned long)(x - -2 + 32) + 24ul);", 1),
         ("return (int)((*(unsigned int *)v & 0x7u) >> 1", 0),
     ] {

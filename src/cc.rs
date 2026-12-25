@@ -91,8 +91,10 @@ struct Ex {
     low: Low,
     /// The same if nobody needs the value.
     effect: Option<String>,
-    /// A call that returns a struct in registers, without a place for it.
+    /// A call that returns a struct, without a place for it.
     call: Option<String>,
+    /// Code for a line of its own, and what is left of the expression after it.
+    first: Option<(String, Addr)>,
 }
 
 /// Everything a function body refers to.
@@ -151,6 +153,8 @@ struct Parser {
     roots: BTreeSet<usize>,
     /// Inside sizeof and friends nothing is recorded as used.
     unevaluated: u32,
+    /// Inside something that may run never or many times, like the right side of `&&`.
+    maybe: u32,
     anon: usize,
     va_list: Ty,
     warnings: Vec<String>,
@@ -215,7 +219,7 @@ fn rvalue(ty: Ty, v: Option<Val>) -> Ex {
         Some(Val::I(i)) => { let (s, p) = low::number(*i, &ty); Low::Text(s, p) }
         _ => Low::Text(String::new(), low::POST),
     };
-    Ex { ty, lval: false, bits: None, shift: 0, v, at: None, low, effect: None, call: None }
+    Ex { ty, lval: false, bits: None, shift: 0, v, at: None, low, effect: None, call: None, first: None }
 }
 
 impl Ex {
@@ -335,6 +339,7 @@ pub fn compile(tokens: Vec<CTok>) -> Res<Module> {
         funcs: vec![],
         roots: BTreeSet::new(),
         unevaluated: 0,
+        maybe: 0,
         anon: 0,
         va_list: ty(K::Array(ty(K::Rec(Rc::new(tag))), Some(1))),
         warnings: vec![],
@@ -667,6 +672,24 @@ impl Parser {
         };
         Ok((format!("{before}{u} = ({u} & {keep:#x}u{l}) | {new}"), Self::read_bits(e, &a)))
     }
+    /// Put the first step of `e` on a line of its own, if it is certain to run once.
+    /// C leaves the order open, except where `maybe` is set.
+    fn settle(&mut self, mut e: Ex) -> Ex {
+        if self.maybe > 0 || self.unevaluated > 0 || self.body.is_none() {
+            return e;
+        }
+        if let Some((code, rest)) = e.first.take() {
+            self.emit(&format!("{code};"));
+            (e.low, e.effect, e.call) = (Low::Addr(rest), Some(String::new()), None);
+        }
+        e
+    }
+    fn maybe<T>(&mut self, f: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
+        self.maybe += 1;
+        let r = f(self);
+        self.maybe -= 1;
+        r
+    }
     /// Copy a struct, or let a call store its result directly.
     fn copy(&mut self, to: &Addr, e: &Ex) -> String {
         match &e.call {
@@ -683,8 +706,8 @@ impl Parser {
         self.by_value(t);
         let tmp = self.temporary(at, "tmp", t)?;
         let e = e.low((format!("({} = {call}, {tmp})", whole(t, &(tmp.to_string(), low::POST))), low::POST));
-        let direct = classes(t).is_some();
-        Ok(Ex { effect: Some(format!("{} = {call}", whole(t, &(tmp.to_string(), low::POST)))), call: direct.then_some(call), ..e })
+        let code = format!("{} = {call}", whole(t, &(tmp.to_string(), low::POST)));
+        Ok(Ex { effect: Some(code.clone()), call: Some(call), first: Some((code, Addr::variable(&tmp, t))), ..e })
     }
 
     fn is_type(&self, n: usize) -> bool {
@@ -1319,7 +1342,7 @@ impl Parser {
             }),
             ";" => Ok(()),
             "if" => {
-                let c = self.condition()?;
+                let c = if self.body.as_ref().unwrap().prefix.is_empty() { self.condition()? } else { self.maybe(|p| p.condition())? };
                 self.emit(&format!("if ({c}) {{"));
                 self.block(|p| p.statement())?;
                 if !self.eat("else") {
@@ -1335,7 +1358,7 @@ impl Parser {
                 Ok(())
             }
             "while" => {
-                let c = self.condition()?;
+                let c = self.maybe(|p| p.condition())?;
                 self.emit(&format!("while ({c}) {{"));
                 self.block(|p| p.looped())?;
                 self.emit("}");
@@ -1347,7 +1370,7 @@ impl Parser {
                 if !self.eat("while") {
                     return self.err("expected `while' after the body of `do'");
                 }
-                let c = self.condition()?;
+                let c = self.maybe(|p| p.condition())?;
                 self.emit(&format!("}} while ({c});"));
                 self.want(";")
             }
@@ -1365,14 +1388,14 @@ impl Parser {
                 head += ";";
                 if !p.is(";") {
                     let at = p.i;
-                    let e = p.expr()?;
+                    let e = p.maybe(|p| p.expr())?;
                     p.scalar(&e, at)?;
                     head += &format!(" {}", p.value(e).text().0);
                 }
                 p.want(";")?;
                 head += ";";
                 if !p.is(")") {
-                    let e = p.expr()?;
+                    let e = p.maybe(|p| p.expr())?;
                     head += &format!(" {}", p.effect(&e));
                 }
                 p.want(")")?;
@@ -1562,7 +1585,7 @@ impl Parser {
         let mut e = self.assign()?;
         while self.eat(",") {
             let first = self.effect(&e);
-            let r = self.assign()?;
+            let r = self.maybe(|p| p.assign())?;
             let r = self.value(r);
             let (value, effect) = (low::paren(&r.text(), low::ASSIGN), self.effect(&r));
             e = rvalue(r.ty, None).low((format!("{first}, {value}"), low::COMMA));
@@ -1598,7 +1621,11 @@ impl Parser {
             return Ok(Ex { effect: Some(code), ..e });
         }
         let Some(t) = low::scalar(&l.ty) else {
-            let v = self.value(new);
+            let mut v = self.value(new);
+            // A result in memory may not go straight to where the arguments could be.
+            if classes(&l.ty).is_none() {
+                v = Ex { call: None, ..self.settle(v) };
+            }
             let effect = self.copy(&place, &v);
             let text = self.copy(&place, &Ex { call: None, ..v });
             return Ok(Ex { effect: Some(effect), ..result.low((text, low::POST)) });
@@ -1659,12 +1686,12 @@ impl Parser {
         let (dead_a, dead_b) = ((taken == Some(false)) as u32, (taken == Some(true)) as u32);
         self.unevaluated += dead_a;
         let short = self.is(":");
-        let a = if short { c.clone() } else { self.expr()? };
+        let a = if short { c.clone() } else { self.maybe(|p| p.expr())? };
         let a = self.value(a);
         self.unevaluated -= dead_a;
         self.want(":")?;
         self.unevaluated += dead_b;
-        let b = self.ternary()?;
+        let b = self.maybe(|p| p.ternary())?;
         self.unevaluated -= dead_b;
         let b = self.value(b);
         let t = match (a.ty.pointee(), b.ty.pointee()) {
@@ -1709,7 +1736,7 @@ impl Parser {
             let op = self.text(0).to_string();
             let Some(prec) = LEVELS.iter().position(|o| o.contains(&op.as_str())).filter(|&p| p >= min) else { return Ok(l) };
             self.i += 1;
-            let r = self.binary(prec + 1)?;
+            let r = if prec < 2 { self.maybe(|p| p.binary(prec + 1))? } else { self.binary(prec + 1)? };
             l = self.binary_result(&op, l, r, at)?;
         }
     }
@@ -1804,7 +1831,7 @@ impl Parser {
         let rt = if shift { r.ty.clone() } else { t.clone() };
         let (mut x, y) = (self.to(&l, &t), if shift { r.text() } else { self.to(&r, &t) });
         // The signedness decides which instruction this is.
-        if t.is_int() && !t.is_signed() && matches!(op, "/" | "%" | ">>" | "<" | ">" | "<=" | ">=") && l.v.is_none() && !x.0.starts_with("(unsigned") {
+        if t.is_int() && !t.is_signed() && matches!(op, "/" | "%" | ">>" | "<" | ">" | "<=" | ">=") && l.v.is_none() && !x.0.starts_with("(unsigned") && (shift || r.v.is_none()) {
             x = (format!("({}){}", low::scalar(&t).unwrap(), low::paren(&x, low::UNARY)), low::UNARY);
         }
         let text = low::binary(op, level, &x, &y);
@@ -2069,6 +2096,7 @@ impl Parser {
         if r.body.borrow().is_none() {
             return self.err_at(at, format!("`{}' is incomplete", r.name));
         }
+        let e = self.settle(e);
         let Some((_, f)) = r.find(&name) else { return self.err_at(self.i - 1, format!("`{}' has no member `{name}'", r.name)) };
         let mut t = f.ty.clone();
         t.konst |= e.ty.konst;
@@ -2126,7 +2154,10 @@ impl Parser {
         while !self.is(")") {
             let here = self.i;
             let a = self.assign()?;
-            let a = self.value(a);
+            let mut a = self.value(a);
+            if classes(&a.ty).is_none() {
+                a = self.settle(a);
+            }
             self.usable(&a.ty, here)?;
             match sig.params.get(n) {
                 Some((_, p)) => {
@@ -2304,6 +2335,10 @@ impl Parser {
                     self.complete(&t, at)?;
                     self.local(at, name.to_string(), &t, 0)?;
                     let mut place = Addr::variable(&name, &t);
+                    if self.maybe == 0 && self.unevaluated == 0 {
+                        code.iter().for_each(|c| self.emit(&format!("{c};")));
+                        return Ok(Ex { lval: true, ..rvalue(t, None).addr(place) });
+                    }
                     place.base = (format!("({}, {})", code.join(", "), place.pointer().0), low::POST);
                     place.var = false;
                     return Ok(Ex { lval: true, ..rvalue(t, None).addr(place) });
@@ -2322,6 +2357,7 @@ impl Parser {
                 let body = self.body.as_mut().unwrap();
                 let outer = (std::mem::take(&mut body.text), std::mem::take(&mut body.prefix));
                 body.depth += 1;
+                let maybe = std::mem::take(&mut self.maybe);
                 while !self.eat("}") {
                     if !matches!(&last.low, Low::Text(s, _) if s.is_empty()) {
                         self.emit_effect(&last);
@@ -2339,6 +2375,7 @@ impl Parser {
                     debug_assert!(self.i > start);
                 }
                 self.scopes.pop();
+                self.maybe = maybe;
                 self.want(")")?;
                 let value = last.text().0;
                 if !value.is_empty() {
@@ -2540,6 +2577,7 @@ impl Parser {
             if t.record().is_some() {
                 // A whole struct value, or else the first of its members without braces.
                 let warnings = self.warnings.len();
+                let written = self.body.as_ref().map_or(0, |b| b.text.len());
                 let e = self.assign()?;
                 if t.compat(&e.ty) {
                     if d.is_some() {
@@ -2556,6 +2594,9 @@ impl Parser {
                     return Ok(0);
                 }
                 self.warnings.truncate(warnings);
+                if let Some(b) = self.body.as_mut() {
+                    b.text.truncate(written);
+                }
                 self.i = at;
             } else if off == 0 && matches!(self.text(0), "") && !matches!(self.t.get(at).map(|t| t.kind), Some(Kind::Num | Kind::Char | Kind::Str)) {
                 return self.err("an array needs an initialiser in braces");
