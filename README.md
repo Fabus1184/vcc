@@ -50,17 +50,17 @@ Surprisingly often. Correct builds out of 10, with DeepSeek V4.1 Flash:
 | | Functions | `-O0` | `-O2` |
 |---|---:|---:|---:|
 | [`hello`](tests/hello.c) | 1 | 10 | 10 |
-| [`mandelbrot`](tests/mandelbrot.c) | 2 | 9 | 10 |
-| [`floats`](tests/floats.c): Newton's method, conversions | 2 | 9 | 9 |
-| [`brainfuck`](tests/brainfuck.c): an interpreter | 2 | 9 | 10 |
+| [`mandelbrot`](tests/mandelbrot.c) | 2 | 10 | 9 |
+| [`floats`](tests/floats.c): Newton's method, conversions | 2 | 10 | 10 |
+| [`brainfuck`](tests/brainfuck.c): an interpreter | 2 | 10 | 10 |
 | [`lists`](tests/lists.c): linked list, `qsort` | 3 | 10 | 10 |
 | [`mix`](tests/mix.c): recursion, structs, strings | 3 | 10 | 10 |
-| [`numbers`](tests/numbers.c): primes, 50!, linear equations | 6 | 10 | 10 |
-| [`sort`](tests/sort.c): four sorting algorithms | 7 | 6 | 8 |
-| [`bits`](tests/bits.c): SHA-256, float matrices | 7 | 8 | 9 |
-| [`calc`](tests/calc.c): parser, hash table | 13 | 10 | 9 |
-| [`chess`](tests/chess.c): move generator | 13 | 7 | 10 |
-| [`lisp`](tests/lisp.c): interpreter with closures | 31 | 7 | 5 |
+| [`numbers`](tests/numbers.c): primes, 50!, linear equations | 6 | 7 | 10 |
+| [`sort`](tests/sort.c): four sorting algorithms | 7 | 5 | 9 |
+| [`bits`](tests/bits.c): SHA-256, float matrices | 7 | 7 | 9 |
+| [`calc`](tests/calc.c): parser, hash table | 13 | 9 | 9 |
+| [`chess`](tests/chess.c): move generator | 13 | 7 | 8 |
+| [`lisp`](tests/lisp.c): interpreter with closures | 31 | 7 | 8 |
 
 The prompt was improved on these programs, so your own code may do worse. Do not ship this.
 
