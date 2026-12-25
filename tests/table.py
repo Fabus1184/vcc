@@ -137,7 +137,7 @@ def main():
         note = m[5].strip() if right < len(runs) else ''
         return f"| {m[1]} | {len(runs[0][1]['functions']):,} | {right}/{len(runs)} | {money(mean('cost'))} | {f'{s:.0f} s' if s < 100 else f'{s / 60:.0f} min' if s > 300 else f'{s:.0f} s'} | {note + ' ' if note else ''}|"
 
-    new = row.sub(update, readme)
+    new = row.sub(update, README.read_text())
     print('\n'.join(m[0] for m in row.finditer(new) if m[2] in names))
     print(sum(r == 'right' for v in done.values() for r, _ in v), 'of', sum(map(len, done.values())), 'right')
     costs()

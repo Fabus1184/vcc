@@ -47,7 +47,7 @@ Everything with one right answer is computed. The rest is vibes. The model gets 
 where structs and constants are resolved already: `node->next = head` becomes
 `*(void **)(node + 8/*next*/) = head`. `vcc --low foo.c` shows it, and `--prompts` the whole question.
 
-## Does it work?
+## Trust me bro benchmarks
 
 Surprisingly often. Every build is one `vcc` call with DeepSeek V4.1 Flash, no cherry-picking:
 
