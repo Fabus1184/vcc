@@ -10,6 +10,8 @@ use std::path::PathBuf;
 type Res<T> = Result<T, String>;
 
 const RETRIES: u32 = 3;
+/// Model calls at the same time. They spend their time waiting, so this has nothing to do with CPUs.
+const PARALLEL: usize = 256;
 
 /// The C compiler may use these for struct copies and the like.
 const HELPERS: [&str; 4] = ["memcpy", "memset", "memmove", "memcmp"];
@@ -206,7 +208,7 @@ pub fn each(what: &str, jobs: &mut [Job], f: impl Fn(&mut Job) -> Res<()> + Sync
     let errors = std::sync::Mutex::new(vec![]);
     let total = queue.lock().unwrap().len();
     ui::Progress::during(what, total, |progress| std::thread::scope(|s| {
-        for _ in 0..16 {
+        for _ in 0..total.min(PARALLEL) {
             s.spawn(|| loop {
                 let Some(job) = queue.lock().unwrap().next() else { return };
                 let name = job.task.name.clone();

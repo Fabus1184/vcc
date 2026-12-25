@@ -13,16 +13,20 @@
 
 </div>
 
-## Why
+## Features
 
-- 🔮 **No code generator.** Just a language model and good vibes.
-- 🧱 **No gcc, no `as`, no `ld`.** Preprocessor, type checker, assembler, linker: all homemade, in Rust.
-- ⚡ **Massively parallel.** 16 functions at a time. Your bottleneck is how long the model thinks.
-- 💸 **Pay per compile.** `hello.c` costs $0.00004. You get a receipt.
-- 🚀 **`-O2` is a polite request.**
-- 🔁 **Fixes its own mistakes.** Assembler errors go straight back to the model.
-- 🧪 **`--test`** sends failing runs back until the program works, or the model gives up.
+- ⚡ **Massively parallel.** All functions compile at the same time. The only limits are your internet and your API.
+- 🪶 **Needs no compute.** On your device, anyway.
+- ☁️ **Cloud-native** code generation.
+- 🧠 **Understands your variable names.** gcc could never.
+- 🎨 **Artisanal binaries.** No two builds are quite the same.
+- 🩹 **Self-healing.** Assembler errors and failed `--test` runs go back to the model.
+- 📈 **Gets better without updates.** Just pass a smarter `--model`.
+- 🚀 **Supports `-O3`.** By asking nicely.
+- 💸 **Transparent pricing.** `hello.c` compiles for $0.00004.
+- 📦 **No gcc, no LLVM, no binutils.** Own preprocessor, type checker, assembler and linker.
 - 🤖 **`--json`** for your other robots.
+- 🦀 **Written in Rust.**
 
 ## Try it
 

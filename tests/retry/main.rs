@@ -48,7 +48,8 @@ fn vcc_on(source: &str, name: &str, args: &[&str], replies: &[&str]) -> Run {
             let text = reply.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
             let reason = if reply == CUT_OFF { "length" } else { "stop" };
             let json = format!("{{\"choices\":[{{\"message\":{{\"content\":\"{text}\"}},\"finish_reason\":\"{reason}\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5,\"cost\":0.25}}}}");
-            write!(c.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}", json.len()).unwrap();
+            let status = if reply == BUSY { "429 Too Many Requests" } else { "200 OK" };
+            write!(c.get_mut(), "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}", json.len()).unwrap();
         }
     });
     let o = Command::new(env!("CARGO_BIN_EXE_vcc"))
@@ -69,6 +70,8 @@ fn returns(n: i32) -> String {
 }
 /// The fake server stops this answer for its length.
 const CUT_OFF: &str = ".Lbody: mov";
+/// The fake server turns this request away.
+const BUSY: &str = "busy";
 const HELLO: &str = ".Lbody:\n movl $text, %edi\n call puts\n xorl %eax, %eax\n.section .rodata\ntext: .string \"hi\"\n";
 
 #[test]
@@ -86,6 +89,12 @@ fn asks_again_when_cut_off() {
     assert!(r.ok && r.asked.len() == 3 && r.asked[0] == r.asked[2], "{}", r.stderr);
     let r = vcc("cutoff-giveup", &[], &[CUT_OFF; 4]);
     assert!(!r.ok && r.stderr.contains("ran out of output tokens"), "{}", r.stderr);
+}
+
+#[test]
+fn waits_when_the_api_is_busy() {
+    let r = vcc("busy", &[], &[BUSY, &returns(0)]);
+    assert!(r.ok && r.asked.len() == 2 && r.stderr.contains("1 model call "), "{}", r.stderr);
 }
 
 #[test]

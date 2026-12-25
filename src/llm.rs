@@ -99,17 +99,27 @@ impl Chat {
             "usage": {"include": true},
         });
         let start = Instant::now();
-        let mut response = ureq::post(api())
-            .config()
-            .timeout_global(Some(Duration::from_secs(1800)))
-            .http_status_as_error(false)
-            .build()
-            .header("Authorization", &format!("Bearer {}", self.key))
-            .send_json(&body)
-            .map_err(|e| format!("could not reach the compiler: {e}"))?;
-        let status = response.status();
-        let text = response.body_mut().read_to_string().map_err(|e| format!("could not read the reply: {e}"))?;
-        let reply: Value = serde_json::from_str(&text).map_err(|_| format!("OpenRouter sent something that is not JSON (HTTP {status})"))?;
+        let mut wait = 1;
+        let (status, reply) = loop {
+            let mut response = ureq::post(api())
+                .config()
+                .timeout_global(Some(Duration::from_secs(1800)))
+                .http_status_as_error(false)
+                .build()
+                .header("Authorization", &format!("Bearer {}", self.key))
+                .send_json(&body)
+                .map_err(|e| format!("could not reach the compiler: {e}"))?;
+            let status = response.status();
+            // Too many requests, or a provider that is overloaded: come back later.
+            if [429, 502, 503].contains(&status.as_u16()) && wait <= 16 {
+                std::thread::sleep(Duration::from_secs(wait));
+                wait *= 2;
+                continue;
+            }
+            let text = response.body_mut().read_to_string().map_err(|e| format!("could not read the reply: {e}"))?;
+            let reply: Value = serde_json::from_str(&text).map_err(|_| format!("OpenRouter sent something that is not JSON (HTTP {status})"))?;
+            break (status, reply);
+        };
         let u = &reply["usage"];
         let usage = Usage {
             calls: 1,
