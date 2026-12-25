@@ -48,7 +48,7 @@ where structs and constants are resolved already: `node->next = head` becomes
 
 ## Does it work?
 
-Surprisingly often. Ten builds each, half with `-O0` and half with `-O2`, by DeepSeek V4.1 Flash:
+Surprisingly often. By DeepSeek V4.1 Flash, no retries, no cherry-picking:
 
 | | Functions | Right | Cost | Time | |
 |---|---:|---:|---:|---:|---|
@@ -65,11 +65,7 @@ Surprisingly often. Ten builds each, half with `-O0` and half with `-O2`, by Dee
 | [`chess`](tests/chess.c): move generator | 13 | 9/10 | $0.0056 | 39 s | |
 | [`lisp`](tests/lisp.c): interpreter with closures | 31 | 7/10 | $0.0050 | 26 s | |
 | [cJSON](https://github.com/DaveGamble/cJSON), unmodified | 114 | 3/5 | $0.023 | 41 s | 🐛 the other two crash |
-| [Lua 5.4](https://www.lua.org), unmodified | 1,055 | it runs | $0.28 | 10 min | 🐛 has bugs |
-
-Lua took several tries for some files, and the good functions were picked by comparing with gcc.
-Closures, coroutines and the garbage collector work. But `a << b` can shift the wrong way, and
-`-0.0` prints as `0.0`.
+| [Lua 5.4](https://www.lua.org), unmodified | 1,055 | 0/1 | $0.27 | 6 min | 🐛 compiles, crashes on startup |
 
 The prompt was improved on these programs, so your own code may do worse. Do not ship this.
 
