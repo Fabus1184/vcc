@@ -54,21 +54,14 @@ Surprisingly often. Every build is one `vcc` call with `claude-haiku-5-5`, no ch
 | | Functions | Right | Cost | Time | |
 |---|---:|---:|---:|---:|---|
 | [`hello`](tests/hello.c) | 1 | 10/10 | $0.00039 | 3 s | |
-| [`mandelbrot`](tests/mandelbrot.c) | 2 | 10/10 | $0.0031 | 12 s | |
-| [`floats`](tests/floats.c): Newton's method, conversions | 2 | 10/10 | $0.0031 | 14 s | |
-| [`brainfuck`](tests/brainfuck.c): an interpreter | 2 | 10/10 | $0.0029 | 17 s | |
-| [`lists`](tests/lists.c): linked list, `qsort` | 3 | 10/10 | $0.0045 | 19 s | |
-| [`mix`](tests/mix.c): recursion, structs, strings | 3 | 10/10 | $0.0041 | 16 s | |
-| [`numbers`](tests/numbers.c): primes, 50!, linear equations | 6 | 10/10 | $0.015 | 31 s | |
-| [`sort`](tests/sort.c): four sorting algorithms | 7 | 10/10 | $0.014 | 22 s | |
 | [`bits`](tests/bits.c): SHA-256, float matrices | 7 | 9/10 | $0.017 | 41 s | |
-| [`calc`](tests/calc.c): parser, hash table | 13 | 10/10 | $0.020 | 33 s | |
 | [`chess`](tests/chess.c): move generator | 13 | 10/10 | $0.030 | 50 s | |
 | [`lisp`](tests/lisp.c): interpreter with closures | 31 | 10/10 | $0.036 | 44 s | |
 | [cJSON](https://github.com/DaveGamble/cJSON), unmodified, proofread by `claude-sonnet-5-6` | 114 | 5/5 | $0.92 | 153 s | |
 | [zlib](https://zlib.net), unmodified, proofread by `claude-sonnet-5-6` | 155 | 1/1 | $2.71 | 10 min | |
 | [Lua 5.4](https://www.lua.org), unmodified, proofread by `claude-sonnet-5-6` | 1,055 | 1/1 | $9.43 | 16 min | 🎉 after earlier versions of vcc failed |
 
+Eight more small programs in [`tests`](tests) were right 80 of 80 times.
 The prompt was improved on these programs, so your own code may do worse. Do not ship this.
 
 ## Usage

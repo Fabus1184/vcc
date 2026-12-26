@@ -124,11 +124,12 @@ def main():
     row = re.compile(r'^\| (\[`?(\w+)[^|]*) \| ([\d,]+) \| \d+/(\d+) \|[^|]*\|[^|]*\|([^|\n]*)\|$', re.M)
     rows = {m[2]: m for m in row.finditer(readme)}
     names = o.names or list(rows)
-    if unknown := set(names) - set(rows):
-        sys.exit(f'not in the table: {", ".join(unknown)}')
+    # Not every small program has a row.
+    if unknown := set(names) - set(rows) - {p.stem for p in TESTS.glob('*.c')}:
+        sys.exit(f'unknown: {", ".join(unknown)}')
     for name in set(names) & set(BIG):
         fetch(name)
-    todo = [(name, i) for name in names for i in range(o.n or int(rows[name][4]))]
+    todo = [(name, i) for name in names for i in range(o.n or (int(rows[name][4]) if name in rows else 1))]
     done = collections.defaultdict(list)
     with concurrent.futures.ThreadPoolExecutor(o.j) as pool:
         for name, result, j in pool.map(lambda t: build(*t, o), todo):
