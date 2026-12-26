@@ -53,7 +53,7 @@ where structs and constants are resolved already: `node->next = head` becomes
 
 [cJSON](https://github.com/DaveGamble/cJSON), [zlib](https://zlib.net), [chibicc](https://github.com/rui314/chibicc), [Doom](https://github.com/ozkl/doomgeneric) and [Lua](https://www.lua.org) are unmodified. In the two failed Doom builds, 974 and 973 of 975 functions were right.
 
-<img src="docs/vibes.svg" alt="Amount of vibes by compiler, without a scale: MSVC has the least, gcc and clang a bit more, vcc is off the chart." width="880">
+<img src="docs/vibes.svg" alt="Amount of vibes by compiler, without a scale: Turbo C is negative, MSVC has barely any, gcc and clang a bit more, vcc is off the chart." width="880">
 
 Eight more small programs in [`tests`](tests) were right 80 of 80 times.
 vcc was developed with these programs as its tests, and Lua and chibicc failed with earlier versions, so your own code may do worse. Do not ship this.
