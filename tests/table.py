@@ -14,6 +14,7 @@ TESTS, OUT, README, COSTS = ROOT / 'tests', ROOT / 'target/table', ROOT / 'READM
 # Sources that are not ours: address, folder in the archive, hash over the files used.
 BIG = {
     'cJSON': ('https://github.com/DaveGamble/cJSON/archive/refs/tags/v1.7.18.tar.gz', r'[^/]+/(cJSON\.[ch])', '21a3f4fc9ca410611885a6c54041b1277e76ac27a4e8c9fb251153ad7dcaba28'),
+    'zlib': ('https://github.com/madler/zlib/archive/refs/tags/v1.2.11.tar.gz', r'[^/]+/([^/]+\.[ch])', '66e1ffa48ddb42f2a53a0b7cdb6b257837e7f8613a783a600e0e7c981be2ba38'),
     'Lua': ('https://www.lua.org/ftp/lua-5.4.9.tar.gz', r'[^/]+/src/(?!luac\.c)([^/]+\.[ch])', 'e40bfbe8e4be43ba8e8273f1cfb0fabd7caa94bfdbdbb247030201671a50bdd6'),
 }
 
@@ -58,6 +59,10 @@ def job(name):
         src = fetch(name)
         want = (TESTS / 'cjson/main.expected').read_bytes()
         return [src / 'cJSON.c', TESTS / 'cjson/main.c', f'-I{src}', '-lm'], lambda p: run(p) == (0, want)
+    if name == 'zlib':
+        src = fetch(name)
+        want = (TESTS / 'zlib/main.expected').read_bytes()
+        return [*sorted(src.glob('*.c')), TESTS / 'zlib/main.c', f'-I{src}', '-DHAVE_UNISTD_H'], lambda p: run(p) == (0, want)
     if name == 'Lua':
         scripts = sorted((TESTS / 'lua').glob('*.lua'))
         return [*sorted(fetch(name).glob('*.c')), '-lm'], lambda p: all(run(p, s.name, folder=TESTS / 'lua')[1] == s.with_suffix('.expected').read_bytes() for s in scripts)

@@ -31,6 +31,7 @@ fn patience() -> u64 {
 }
 /// Errors after which the same question may well be answered.
 pub const OUT_OF_TOKENS: &str = "the model ran out of output tokens";
+pub const REFUSED: &str = "the model refuses to compile this";
 pub const NOTHING: &str = "the model returned nothing";
 const OPENROUTER: &str = "https://openrouter.ai/api/v1/chat/completions";
 const ANTHROPIC: &str = "https://api.anthropic.com/v1/messages";
@@ -403,7 +404,7 @@ impl Chat {
             (text("content").unwrap_or_default(), text("reasoning").filter(|t| !t.is_empty()), &choice["finish_reason"])
         };
         if end == "refusal" {
-            return Err("the model refuses to compile this".into());
+            return Err(REFUSED.into());
         }
         // Half an answer is no use, also not as part of the conversation.
         if end == "length" || end == "max_tokens" {

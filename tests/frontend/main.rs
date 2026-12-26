@@ -95,6 +95,22 @@ fn rejects_bad_c() {
 }
 
 #[test]
+fn rejects_bad_old_style_definitions() {
+    let d = dir("old");
+    for (code, want) in [
+        ("int f(a);", "need a function body"),
+        ("int f(a) float a; { return 1; }", "float parameters"),
+        ("int f(a) int b; { return 1; }", "not a parameter"),
+        ("int f(a) int a, a; { return 1; }", "declared twice"),
+        ("int f(a, int b) { return 1; }", "expected a parameter name"),
+    ] {
+        std::fs::write(d.join("t.c"), code).unwrap();
+        let (ok, _, err) = run(&d, VCC, &["--prompts", "t.c"]);
+        assert!(!ok && err.contains(want), "{code}\nwanted: {want}\ngot: {err}");
+    }
+}
+
+#[test]
 fn points_at_the_mistake() {
     let d = dir("caret");
     for (source, want) in [
@@ -212,7 +228,7 @@ fn low_level_c_means_the_same() {
                 let flags = "-O1 -std=gnu17 -w -fpermissive -fno-builtin -fno-strict-aliasing -fwrapv -fno-pie -no-pie";
                 let args: Vec<&str> = flags.split(' ').chain([low.as_str(), "-lm", "-o", &b]).collect();
                 ok(d, "gcc", &args);
-                ok(d, "gcc", &["-O1", "-w", "-fwrapv", source, "-lm", "-o", &a]);
+                ok(d, "gcc", &["-O1", "-std=gnu17", "-fpermissive", "-w", "-fwrapv", source, "-lm", "-o", &a]);
                 assert_eq!(run(d, &b, &[]), run(d, &format!("./{a}"), &[]), "{name}: left with, right without low-level C");
             });
         }

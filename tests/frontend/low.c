@@ -25,6 +25,9 @@ double grid[2][3] = { { 1, 2, 3 }, { 4, 5, 6 } };
 volatile int hits;
 
 static int add(int a, int b) { return a + b; }
+long old(char, const byte *, int (*)(int, int), long);
+long old(c, v, f, n) char c; const byte v[]; int f(int, int); register long n; { return f(c, v[1]) * n; }
+int older(a, b) { return a - b; }
 static int count(void) { static int n = 10; return n++ + ++calls; }
 static struct two mk2(double d, int i) { struct two t = { d, i }; return t; }
 static struct big mkbig(long x) { struct big b = { { x, x * 2 } }; b.a[4] = -x; return b; }
@@ -136,6 +139,8 @@ static void nothing(void) { return (void)count(); }
 static int cmp(const void *a, const void *b) { const struct two *x = a, *y = b; return (x->i > y->i) - (x->i < y->i); }
 
 int main(int argc, char **argv) {
+    byte olds[] = { 3, 4 };
+    printf("%ld %d\n", old(5, olds, add, 1L << 33), older(9, 4));
     pointers(); bits(); numbers(); structs(); nothing();
     int (*fp[2])(int, int) = { add, *add };
     struct two s[4] = { { 1, 4 }, { 2, 2 }, { 3, 3 }, { 4, 1 } };

@@ -51,11 +51,11 @@ fn vcc_with(source: &str, name: &str, args: &[&str], replies: &[&str], env: &[(&
             let body_seen = body.clone();
             send.send(String::from_utf8(body).unwrap()).unwrap();
             let text = reply.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
-            let reason = if reply == CUT_OFF { "length" } else { "stop" };
+            let reason = if reply == CUT_OFF { "length" } else if reply == REFUSAL { "refusal" } else { "stop" };
             let json = format!("{{\"choices\":[{{\"message\":{{\"content\":\"{text}\"}},\"finish_reason\":\"{reason}\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5,\"cost\":0.25}}}}");
             let claude = serde_json::from_slice::<serde_json::Value>(&body_seen).unwrap()["model"].as_str().unwrap().starts_with("claude-");
             let json = if claude {
-                let reason = if reply == CUT_OFF { "max_tokens" } else { "end_turn" };
+                let reason = if reply == CUT_OFF { "max_tokens" } else if reply == REFUSAL { "refusal" } else { "end_turn" };
                 format!("{{\"content\":[{{\"type\":\"thinking\",\"thinking\":\"Hmm.\",\"signature\":\"x\"}},{{\"type\":\"text\",\"text\":\"{text}\"}}],\"stop_reason\":\"{reason}\",\"usage\":{{\"input_tokens\":10000,\"output_tokens\":2000}}}}")
             } else {
                 json
@@ -90,6 +90,8 @@ fn returns(n: i32) -> String {
 const CUT_OFF: &str = ".Lbody: mov";
 /// The fake server turns this request away.
 const BUSY: &str = "busy";
+
+const REFUSAL: &str = "no";
 const HELLO: &str = ".Lbody:\n movl $text, %edi\n call puts\n xorl %eax, %eax\n.section .rodata\ntext: .string \"hi\"\n";
 
 #[test]
@@ -342,6 +344,17 @@ fn starts_over_when_stuck() {
     let good = returns(0);
     let r = vcc("stuck", &[], &[bad, bad, bad, bad, &good]);
     assert!(r.ok && r.asked[3].contains("frob") && !r.asked[4].contains("frob"), "{}", r.stderr);
+}
+
+#[test]
+fn asks_the_other_model_after_a_refusal() {
+    let other = ["--proofreader", "claude-sonnet-5-6"];
+    let r = vcc("proofread-refused", &other, &[REFUSAL, &returns(0), "correct"]);
+    assert!(r.ok && r.asked.len() == 3 && r.asked[1].contains("claude-sonnet-5-6"), "{}", r.stderr);
+    let r = vcc("proofread-refused-twice", &other, &[REFUSAL, REFUSAL]);
+    assert!(!r.ok && r.asked.len() == 2 && r.stderr.contains("refuses to compile"), "{}", r.stderr);
+    let r = vcc("refused", &[], &[REFUSAL]);
+    assert!(!r.ok && r.asked.len() == 1 && r.stderr.contains("refuses to compile"), "{}", r.stderr);
 }
 
 /// Answers that did not fit leave the proofreader something to do.

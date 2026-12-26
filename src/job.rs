@@ -90,6 +90,16 @@ impl Job {
                     tries += 1;
                     continue;
                 }
+                // One other model may see it differently; its word is final.
+                Err(e) if e == llm::REFUSED && self.asm.is_empty() && self.proofreader.as_ref().is_some_and(|p| *p != self.chat.model) => {
+                    let other = self.chat.fresh(self.proofreader.as_ref().unwrap())?;
+                    if self.verbose {
+                        ui::say(&format!("{} {}: asking {} about `{}': {e}", ui::err(ui::YELLOW, "↻"), self.file, other.model, self.task.name));
+                    }
+                    warn!(why = e, model = other.model, "asking the other model");
+                    (self.chat.model, self.chat.key) = (other.model, other.key);
+                    continue;
+                }
                 Err(e) if !self.asm.is_empty() && !may_keep => {
                     warn!(why = e, "keeping the code before the correction");
                     return Ok(());

@@ -1,0 +1,35 @@
+0 7fcb6d82 ff9ba528
+7fcb6d82 ff9ba528 b5b6756a 05a501d2 200073
+level 0: 1 200026 7e34dbb7 0 | 1 200000 same 0
+level 1: 1 71074 748e9a8a 0 | 1 200000 same 0
+level 2: 1 69751 beeacac2 0 | 1 200000 same 0
+level 3: 1 67603 17212075 0 | 1 200000 same 0
+level 4: 1 66982 d7bdbec2 0 | 1 200000 same 0
+level 5: 1 66135 e7b4991f 0 | 1 200000 same 0
+level 6: 1 64691 0925e9ef 0 | 1 200000 same 0
+level 7: 1 64289 ffa0e0f5 0 | 1 200000 same 0
+level 8: 1 63748 278ca7c3 0 | 1 200000 same 0
+level 9: 1 63748 278ca7c3 0 | 1 200000 same 0
+filtered: 1 64695 09c338ff 0 | 1 200000 same 0
+huffman: 1 128006 96f982ff 0 | 1 200000 same 0
+rle: 1 102841 2461b196 0 | 1 200000 same 0
+fixed: 1 66887 1772903f 0 | 1 200000 same 0
+small: 1 71114 cb7d4341 0 | 1 200000 same 0
+sync: 1 63126 b8f2da81 0 | 1 200000 same 0
+full: 1 68226 dfc423ca 0 | 1 200000 same 0
+partial: 1 64096 9370684e 0 | 1 200000 same 0
+raw: 1 64685 4725d9f7 0 | 1 200000 same 0
+gzip: 1 64703 210f9516 0 | 1 200000 same 0
+dictionary: 1 64672 2c509271 0 | 1 200000 same 0
+raw dictionary: 1 71147 f29ac497 0 | 1 200000 same 0
+broken: 1 0 0 777 0 0 0 0 | short -5 cut -3 whole 0 5000
+bad 0: -3 invalid block type
+bad 1: -3 invalid stored block lengths
+bad 2: -3 incorrect header check
+bad 3: -3 unknown compression method
+bad 4: -3 too many length or distance symbols
+bad 5: -3 invalid distance too far back
+errors: data error, insufficient memory, stream error
+gz: write 50000 puts 16 printf 12 putc 33 seek 51029 close 0
+gz: read 50000 same 1 [] [hello from vcc] [42 vibes ff] getc 33 ungetc 63 getc 63 tell 50029 read 1000 eof 1 rewind 0 seek 30000 same 1 close 0
+gz: all 51033 last 101 close 0

@@ -1088,6 +1088,10 @@ impl Parser {
             self.i += 2;
             return Ok(ty(K::Func(f)));
         }
+        if self.t[self.i].kind == Kind::Ident && !self.is_type(0) {
+            f.params = self.old_style()?;
+            return Ok(ty(K::Func(f)));
+        }
         self.scopes.push(Scope::default());
         loop {
             if self.eat("...") {
@@ -1095,19 +1099,12 @@ impl Parser {
                 break;
             }
             if !self.is_type(0) {
-                return self.err("expected a parameter type (old-style definitions are not supported)");
+                return self.err("expected a parameter type");
             }
             let base = self.specifiers()?.1;
             let (name, t) = self.declarator(base)?;
             self.attributes()?;
-            let t = match &*t.k {
-                K::Array(e, _) => ptr(e.clone()),
-                K::Func(_) => ptr(t),
-                _ => t,
-            };
-            if t.is_void() {
-                return self.err("a parameter cannot be void");
-            }
+            let t = self.as_parameter(t)?;
             if let Some(n) = &name {
                 self.bind(n, Entity::Local(t.clone(), n.clone()));
             }
@@ -1119,6 +1116,59 @@ impl Parser {
         self.scopes.pop();
         self.want(")")?;
         Ok(ty(K::Func(f)))
+    }
+
+    fn as_parameter(&mut self, t: Ty) -> Res<Ty> {
+        let t = match &*t.k {
+            K::Array(e, _) => ptr(e.clone()),
+            K::Func(_) => ptr(t),
+            _ => t,
+        };
+        if t.is_void() {
+            return self.err("a parameter cannot be void");
+        }
+        Ok(t)
+    }
+
+    /// The parameters of `int f(a, b) int a; char *b; {`. Callers see them like a prototype.
+    fn old_style(&mut self) -> Res<Vec<(Option<Rc<str>>, Ty)>> {
+        let mut names: Vec<(Rc<str>, Option<Ty>)> = vec![];
+        loop {
+            if self.t[self.i].kind != Kind::Ident || self.is_type(0) {
+                return self.err("expected a parameter name");
+            }
+            names.push((self.text(0).into(), None));
+            self.i += 1;
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.want(")")?;
+        if !self.is("{") && !self.is_type(0) {
+            return self.err("parameter names without types need a function body");
+        }
+        while !self.is("{") {
+            let base = self.specifiers()?.1;
+            loop {
+                let at = self.i;
+                let (name, t) = self.declarator(base.clone())?;
+                let t = self.as_parameter(t)?;
+                // It would arrive as a double.
+                if matches!(*t.k, K::Float(4)) {
+                    return self.err_at(at, "float parameters of old-style definitions are not supported");
+                }
+                match names.iter_mut().find(|n| Some(&n.0) == name.as_ref()) {
+                    Some((_, place @ None)) => *place = Some(t),
+                    Some(_) => return self.err_at(at, "this parameter is declared twice"),
+                    None => return self.err_at(at, "this is not a parameter of the function"),
+                }
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.want(";")?;
+        }
+        Ok(names.into_iter().map(|(n, t)| (Some(n), t.unwrap_or_else(|| int_(true)))).collect())
     }
 
     fn type_name(&mut self) -> Res<Ty> {
