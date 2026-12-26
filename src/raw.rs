@@ -2,6 +2,7 @@
 //! nobody knows them before linking. No instruction is ever encoded here.
 use crate::asm::assemble;
 use crate::llm::SYSTEM;
+use tracing::debug;
 
 type Res<T> = Result<T, String>;
 
@@ -44,11 +45,13 @@ pub fn meaning(text: &str) -> (String, bool) {
             out += &format!("{label} ");
         }
         if code.split_whitespace().any(|p| !p.ends_with(':')) {
+            // Alone it does not know the labels of the function, but it may name any symbol.
             let said = comment.trim().split("  ").next().unwrap();
-            if !said.is_empty() && assemble("comment", said).is_ok() {
+            if !said.is_empty() && assemble("comment", &said.replace(".L", "L")).is_ok() {
                 out += &format!("    {said}");
             } else {
                 clear = false;
+                debug!(line, "the comment does not say it clearly");
             }
         }
         out.push('\n');
@@ -94,7 +97,7 @@ mod tests {
 
     #[test]
     fn comments() {
-        assert_eq!(meaning(".Lbody:\n31 c0 # xorl %eax,%eax  zero\n.La: c3 # ret"), (".Lbody: \n    xorl %eax,%eax\n.La:     ret\n".into(), true));
+        assert_eq!(meaning(".Lbody:\n31 c0 # xorl %eax,%eax  zero\n.La: eb rel8(.La) # jmp .La"), (".Lbody: \n    xorl %eax,%eax\n.La:     jmp .La\n".into(), true));
         assert_eq!(meaning("89 45 f8 # movl %eax,(%i)\n90"), ("\n\n".into(), false));
     }
 

@@ -153,7 +153,8 @@ impl Walk<'_> {
     fn step(&mut self, l: &Line, k: &mut Known) {
         let (op, line) = (l.op, l.text);
         let is_reg = |a: &str| a.starts_with('%') && !a.contains(['(', ':']);
-        let bare = op.trim_end_matches(['b', 'w', 'l', 'q']);
+        // imul and sub end like that without a size too.
+        let bare = if ["imul", "mul", "sub", "sbb"].contains(&op) { op } else { op.strip_suffix(['b', 'w', 'l', 'q']).unwrap_or(op) };
         if op.starts_with("call") {
             let target = l.args.first().copied().unwrap_or("");
             self.address(k, target, line);
@@ -322,6 +323,9 @@ mod tests {
             ("movl 32(%rdi), %eax\nmovq (%rdi,%rax,8), %rax\nmovl (%rax), %eax", ""),
             ("movl 32(%rdi), %eax\nleal 1(%rax), %ecx", ""),
             ("movl $text, %eax\nmovb (%rax), %al", ""),
+            ("imull $320, -8(%rbp), %eax\nimul $3, %rax, %rdx", ""),
+            ("subl %ecx, %ecx\nsub %edx, %edx", ""),
+            ("movl $2, %eax\nimul %ecx", "uses %ecx"),
             ("jmp .Lb\n.La: movl %ecx, %eax\njmp .Lreturn\n.Lb: movl $1, %ecx\njmp .La", ""),
         ] {
             let got = doubts(code, &facts).join("\n");
