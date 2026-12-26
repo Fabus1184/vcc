@@ -138,22 +138,17 @@ impl Job {
                     let mistakes = if self.proofreader.is_some() && !may_keep && objections < RETRIES { self.mistakes() } else { None };
                     let Some(m) = mistakes else { return Ok(()) };
                     info!(remarks = m.lines().count(), "the proofreader objects");
-                    let better = self.proofreader.clone().filter(|p| objections == 1 && *p != self.chat.model);
-                    if let Some(better) = better {
-                        // Too difficult for this model: it does not get better from here on.
-                        let other = self.chat.fresh(&better)?;
-                        if self.verbose {
-                            ui::say(&format!("{} {}: {better} writes `{}' itself", ui::err(ui::YELLOW, "↻"), self.file, self.task.name));
-                        }
-                        warn!(model = better, "the proofreader writes it itself");
-                        (self.chat.model, self.chat.key) = (other.model, other.key);
-                        self.chat.messages.truncate(2);
-                        self.chat.thoughts.clear();
+                    // Too difficult for this model: it does not get better from here on.
+                    if objections == 1 && self.hand_over()? {
                         (tries, objections, doubted) = (0, 2, false);
                         continue;
                     }
                     self.complain(&format!("A proofreader compared your code with the C and says:\n{m}\n\nAnswer with your complete corrected code, or with your code as it was where the proofreader is wrong."));
                     (tries, objections) = (0, objections + 1);
+                }
+                Err(e) if tries == RETRIES && !may_keep && self.hand_over()? => {
+                    info!(why = e, "no useful answer");
+                    (tries, objections, doubted) = (0, objections.max(1), false);
                 }
                 // Better the code that was only suspected.
                 Err(e) if tries == RETRIES && !self.asm.is_empty() && !may_keep => {
@@ -171,6 +166,20 @@ impl Job {
                 }
             }
         }
+    }
+
+    /// Let the proofreader write the function from the beginning, if that is another model.
+    fn hand_over(&mut self) -> Res<bool> {
+        let Some(better) = self.proofreader.clone().filter(|p| *p != self.chat.model) else { return Ok(false) };
+        let other = self.chat.fresh(&better)?;
+        if self.verbose {
+            ui::say(&format!("{} {}: {better} writes `{}' itself", ui::err(ui::YELLOW, "↻"), self.file, self.task.name));
+        }
+        warn!(model = better, "the proofreader writes it itself");
+        (self.chat.model, self.chat.key) = (other.model, other.key);
+        self.chat.messages.truncate(2);
+        self.chat.thoughts.clear();
+        Ok(true)
     }
 
     /// What a second look finds wrong, by a model that does not know who wrote it.

@@ -29,6 +29,8 @@ pub struct Facts {
 struct Known {
     full: u64,
     low: u64,
+    /// Those that may hold only four bytes, so no address.
+    half: u64,
     slots: Vec<bool>,
 }
 
@@ -118,12 +120,24 @@ impl Walk<'_> {
     fn sets(k: &mut Known, name: &str) {
         if let Some((n, size)) = reg(name.trim_start_matches('%')) {
             if size >= 4 { k.full |= 1 << n } else { k.low |= 1 << n }
+            if size == 4 { k.half |= 1 << n } else if size == 8 { k.half &= !(1 << n) }
         }
     }
     fn address(&mut self, k: &mut Known, operand: &str, line: &str) {
         for part in operand.split('%').skip(1) {
             let name: String = part.chars().take_while(|c| c.is_alphanumeric()).collect();
             self.uses(k, &name, None, line);
+        }
+        // lea calculates with numbers too, and next to another register it can be an index.
+        if line.starts_with("lea") {
+            return;
+        }
+        let Some(base) = operand.rsplit_once("(%").and_then(|(_, b)| b.strip_suffix(')')) else { return };
+        if let Some((n, 8)) = reg(base).filter(|r| k.half & 1 << r.0 != 0) {
+            if let Some(f) = &mut self.found {
+                f.push(format!("`{line}' uses %{base} as an address, but on some way to it only its 32-bit half was written; was the pointer overwritten?"));
+            }
+            k.half &= !(1 << n);
         }
     }
     fn slot(&mut self, k: &mut Known, operand: &str, write: bool, line: &str) {
@@ -151,7 +165,7 @@ impl Walk<'_> {
                     self.uses(k, "al", None, line);
                 }
             }
-            (k.full, k.low) = (0, 0);
+            (k.full, k.low, k.half) = (0, 0, 0);
             match callee {
                 Some(c) => c.result.iter().for_each(|r| Self::sets(k, r)),
                 None => ["rax", "rdx", "xmm0", "xmm1"].iter().for_each(|r| Self::sets(k, r)),
@@ -208,6 +222,12 @@ impl Walk<'_> {
             }
             if !compares {
                 Self::sets(k, last);
+                // Addresses of the program itself fit.
+                if sources.first().is_some_and(|s| s.starts_with('$')) && op.starts_with("mov") {
+                    if let Some((n, _)) = reg(&last[1..]) {
+                        k.half &= !(1 << n);
+                    }
+                }
             }
         } else {
             self.slot(k, last, only_writes, line);
@@ -230,7 +250,7 @@ pub fn doubts(code: &str, facts: &Facts) -> Vec<String> {
         let Some(old) = states.get_mut(i) else { return };
         let new = match &old {
             // Known is only what is known on every way here.
-            Some(o) => Known { full: o.full & k.full, low: (o.low | o.full) & (k.low | k.full), slots: o.slots.iter().zip(&k.slots).map(|(a, b)| *a && *b).collect() },
+            Some(o) => Known { full: o.full & k.full, low: (o.low | o.full) & (k.low | k.full), half: o.half | k.half, slots: o.slots.iter().zip(&k.slots).map(|(a, b)| *a && *b).collect() },
             None => k.clone(),
         };
         if old.as_ref() != Some(&new) {
@@ -298,6 +318,10 @@ mod tests {
             ("call f\ntestb %al, %al\nsete %cl\nmovzbl %cl, %ecx\nmovl %ecx, %edx", ""),
             ("cmpq $0, %rdi\nsete %cl\nmovl %ecx, %edx", "upper bytes"),
             ("movl %edi, %eax\ncltd\nidivl %edi\nmovl %edx, %eax", ""),
+            ("movl 32(%rdi), %edi\naddl 108(%rdi), %edi", "uses %rdi as an address"),
+            ("movl 32(%rdi), %eax\nmovq (%rdi,%rax,8), %rax\nmovl (%rax), %eax", ""),
+            ("movl 32(%rdi), %eax\nleal 1(%rax), %ecx", ""),
+            ("movl $text, %eax\nmovb (%rax), %al", ""),
             ("jmp .Lb\n.La: movl %ecx, %eax\njmp .Lreturn\n.Lb: movl $1, %ecx\njmp .La", ""),
         ] {
             let got = doubts(code, &facts).join("\n");

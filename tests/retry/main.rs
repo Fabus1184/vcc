@@ -145,6 +145,10 @@ fn lets_another_model_proofread() {
     let r = vcc("proofread-takes-over", &["--proofreader", "claude-sonnet-5-6", "--json"], &[&returns(1), "returns 1", &returns(2), "returns 2", &returns(0), "correct"]);
     assert!(r.ok && r.asked.len() == 6, "{:?}\n{}", r.asked, r.stderr);
     assert!(r.asked[4].contains("claude-sonnet-5-6") && !r.asked[4].contains("returns 2"), "{}", r.asked[4]);
+    // Also when nothing useful comes back after an objection, rather than keeping the wrong code.
+    let bad = ".Lbody: frob\n";
+    let r = vcc("proofread-gives-up", &["--proofreader", "claude-sonnet-5-6"], &[&returns(1), "returns 1", bad, bad, bad, bad, &returns(0), "correct"]);
+    assert!(r.ok && r.asked.len() == 8 && r.asked[6].contains("claude-sonnet-5-6"), "{:?}\n{}", r.asked, r.stderr);
     let r = vcc("proofread-unknown", &["--proofreader", "claude-nope"], &[]);
     assert!(!r.ok && r.stderr.contains("no price known for claude-nope"), "{}", r.stderr);
 }
