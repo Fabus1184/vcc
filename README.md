@@ -27,6 +27,7 @@
 - 🚀 **Supports `-O3`.** By asking nicely.
 - 💸 **Transparent pricing.** `hello.c` compiles for $0.00006 with the default model.
 - 📦 **No gcc, no LLVM, no binutils.** Own preprocessor, type checker, assembler and linker.
+- 🔢 **`--raw` skips the assembler.** The model writes the machine code itself, byte by byte. It works for all of cJSON.
 - 🤖 **`--json`** for your other robots.
 - 🦀 **Written in Rust.**
 
@@ -74,6 +75,7 @@ usage: vcc [options] file...
   --prompts     show what the model would be asked, without asking it
   --low         show the low-level C it gets to read
   --yolo        no proofreading: cheaper, faster, wronger
+  --raw         no assembler: the model writes the machine code itself, byte by byte
   --cache       reuse functions accepted in earlier --cache builds, and keep new ones
   --chat        show the exact conversation with the model
   --model ID    OpenRouter model, or claude-... from Anthropic (or $VCC_MODEL)

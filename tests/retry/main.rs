@@ -579,3 +579,17 @@ int main(void) {{
     let o = Command::new(dir.join("caller")).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&o.stdout), "took\n");
 }
+
+#[test]
+fn writes_bytes() {
+    // jmp over int3; counter = 5; call puts; return 0; and a string of its own.
+    let code = "Here it is:\n.Lbody:\neb rel8(.Lon) # jmp .Lon\ncc # int3\n.Lon:\nc7 05 rel32(counter-4) 05000000 # movl $5,counter(%rip)\n48 8d 3d rel32(.Lhi) # leaq .Lhi(%rip),%rdi\ne8 rel32(puts) # call puts\n31 c0 # xorl %eax,%eax\ne9 rel32(.Lreturn) # jmp .Lreturn\n.Lhi: 68 69 00\n";
+    let r = vcc("raw", &["--raw"], &["```\n.Lbody:\nmov eax\n```", "31 c0", ".Lbody: 5b # popq %rbx\n", code]);
+    assert!(r.ok, "{}", r.stderr);
+    assert!(r.asked[0].contains("rel32(name)") && !r.asked[0].contains("The assembler is small"));
+    assert!(r.asked[1].contains("`mov' is not a hex byte"));
+    assert!(r.asked[2].contains("must start with the label .Lbody:"));
+    assert!(r.asked[3].contains("entry, exit and stack frame are already written"));
+    let o = Command::new(r.dir.join("prog")).output().unwrap();
+    assert_eq!((o.status.code(), &*o.stdout), (Some(0), &b"hi\n"[..]));
+}

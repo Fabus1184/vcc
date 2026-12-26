@@ -11,6 +11,7 @@ mod link;
 mod llm;
 mod low;
 mod pp;
+mod raw;
 mod sandbox;
 mod types;
 mod ui;
@@ -36,6 +37,7 @@ const HELP: &str = "usage: vcc [options] file...
   --prompts     show what the model would be asked, without asking it
   --low         show the low-level C it gets to read
   --yolo        no proofreading: cheaper, faster, wronger
+  --raw         no assembler: the model writes the machine code itself, byte by byte
   --cache       reuse functions accepted in earlier --cache builds, and keep new ones
   --chat        show the exact conversation with the model
   --model ID    OpenRouter model, or claude-... from Anthropic (or $VCC_MODEL)
@@ -69,6 +71,7 @@ struct Opts {
     low: bool,
     cache: bool,
     yolo: bool,
+    raw: bool,
     proofreader: Option<String>,
     fallback: Option<String>,
     test: Option<String>,
@@ -96,6 +99,7 @@ fn parse_args() -> Res<Option<Opts>> {
             "--prompts" => o.prompts = true,
             "--low" => o.low = true,
             "--yolo" => o.yolo = true,
+            "--raw" => o.raw = true,
             "--proofreader" => o.proofreader = Some(value("")?),
             "--fallback" => o.fallback = Some(value("")?),
             "--cache" => o.cache = true,
@@ -222,7 +226,7 @@ fn build(o: &Opts, units: &mut Vec<Unit>, jobs: &mut Vec<Job>) -> Res<()> {
                 budget: llm::budget(task.lines),
                 hasty: false,
             };
-            jobs.push(Job::new(f, task, chat, o.verbose, proofreader.clone(), o.fallback.clone()));
+            jobs.push(Job::new(f, task, chat, o.verbose, proofreader.clone(), o.fallback.clone(), o.raw));
         }
         units.push(Unit { file: f.clone(), data: module.data, jobs: first..jobs.len() });
     }

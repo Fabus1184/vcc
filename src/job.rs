@@ -4,6 +4,7 @@ use crate::cc::{Region, Task};
 use crate::elf::{Place, WRITE};
 use crate::flow;
 use crate::llm::{self, Chat};
+use crate::raw;
 use crate::ui;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -34,6 +35,8 @@ pub struct Job {
     pub proofreader: Option<String>,
     /// Who gets the functions that the model refuses.
     pub fallback: Option<String>,
+    /// Whether the model writes bytes instead of assembly.
+    raw: bool,
     /// Whether all attempts were rejected.
     stuck: bool,
 }
@@ -41,10 +44,10 @@ pub struct Job {
 const PROOFREAD: &str = "Go through the C statement by statement and compare: is every statement there, are all loads and offsets right, is every register still valid where it is used, are widths, signs and conditions right? Harmless differences are fine. If the program behaves exactly as the C says, answer with the single word: correct\nOtherwise describe each mistake in one line, with the instruction that is wrong.";
 
 impl Job {
-    pub fn new(file: &str, task: Task, mut chat: Chat, verbose: bool, proofreader: Option<String>, fallback: Option<String>) -> Job {
-        chat.say("system", llm::SYSTEM);
+    pub fn new(file: &str, task: Task, mut chat: Chat, verbose: bool, proofreader: Option<String>, fallback: Option<String>, raw: bool) -> Job {
+        chat.say("system", &system(raw));
         chat.say("user", &task.prompt);
-        Job { file: file.into(), task, chat, asm: String::new(), reply: String::new(), cached: false, blames_source: None, verbose, proofreader, fallback, stuck: false }
+        Job { file: file.into(), task, chat, asm: String::new(), reply: String::new(), cached: false, blames_source: None, verbose, proofreader, fallback, raw, stuck: false }
     }
 
     fn fail<T>(&self, m: &str) -> Res<T> {
@@ -127,7 +130,9 @@ impl Job {
                     self.cached = false;
                     (self.reply, self.asm) = (reply, asm);
                     // Only once: it may well be right.
-                    let doubts = if doubted || may_keep { vec![] } else { flow::doubts(&tidy(&self.reply, &self.task), &self.task.facts) };
+                    let text = tidy(&self.reply, &self.task, self.raw);
+                    let (text, clear) = if self.raw { raw::meaning(&text) } else { (text, true) };
+                    let doubts = if doubted || may_keep || !clear { vec![] } else { flow::doubts(&text, &self.task.facts) };
                     if !doubts.is_empty() {
                         info!(doubts = doubts.len(), first = doubts[0], "something is used before it has a value");
                         self.complain(&format!("Following your code line by line shows:\n{}\n\nCompare it with the C, from the first statement on. Answer with your complete corrected code, or with your code as it was if the C does the same.", doubts.join("\n")));
@@ -191,8 +196,8 @@ impl Job {
         if *model != self.chat.model && ["none", "low"].contains(&chat.effort.as_str()) {
             chat.effort = "medium".into();
         }
-        chat.say("system", llm::SYSTEM);
-        chat.say("user", &format!("{}\n\nProofread this translation of the function above:\n\n{}\n{PROOFREAD}", self.task.prompt, tidy(&self.reply, &self.task)));
+        chat.say("system", &system(self.raw));
+        chat.say("user", &format!("{}\n\nProofread this translation of the function above:\n\n{}\n{}{PROOFREAD}", self.task.prompt, tidy(&self.reply, &self.task, self.raw), if self.raw { "Decode the bytes; the comments may be wrong. " } else { "" }));
         // Without an answer the code counts as good: the assembler took it.
         let answer = info_span!("proofread").in_scope(|| chat.ask());
         self.chat.usage += chat.usage;
@@ -222,9 +227,11 @@ impl Job {
     fn check(&self, reply: &str) -> Res<String> {
         let name = &self.task.name;
         let drop = [".globl", ".global", ".type", ".size", ".file", ".ident", ".local"];
-        let text: String = tidy(reply, &self.task).lines().filter(|l| !drop.iter().any(|d| l.trim_start().split_whitespace().next() == Some(d))).map(|l| format!("{l}\n")).collect();
+        let text = tidy(reply, &self.task, self.raw);
+        let (text, meaning) = if self.raw { (raw::directives(&text)?, raw::meaning(&text).0) } else { (text.clone(), text) };
+        let text: String = text.lines().filter(|l| !drop.iter().any(|d| l.trim_start().split_whitespace().next() == Some(d))).map(|l| format!("{l}\n")).collect();
         let mut errors = vec![];
-        for (n, line) in text.lines().enumerate() {
+        for (n, line) in meaning.lines().enumerate() {
             let code = line.split('#').next().unwrap();
             let words: Vec<&str> = code.split(|c: char| !(c.is_alphanumeric() || matches!(c, '%' | '_' | '.' | ':' | '$'))).filter(|w| !w.is_empty()).collect();
             let op = words.iter().find(|w| !w.ends_with(':')).copied().unwrap_or("");
@@ -277,7 +284,7 @@ impl Job {
     // ----- cache
 
     fn key(&self) -> Value {
-        json!({"model": self.chat.model, "effort": self.chat.effort, "system": llm::SYSTEM, "prompt": self.task.prompt, "proofread": self.proofreader})
+        json!({"model": self.chat.model, "effort": self.chat.effort, "system": system(self.raw), "prompt": self.task.prompt, "proofread": self.proofreader})
     }
 
     fn path(&self) -> PathBuf {
@@ -308,6 +315,10 @@ impl Job {
     pub fn forget(&self) {
         let _ = std::fs::remove_file(self.path());
     }
+}
+
+fn system(raw: bool) -> String {
+    if raw { raw::system() } else { llm::SYSTEM.into() }
 }
 
 /// An instruction and its operands.
@@ -380,8 +391,15 @@ fn width(op: &str, operands: &[String]) -> Option<i64> {
 
 /// Slips with a single right answer: a missing first label, words before it, and a variable
 /// of the stack frame written like a global one.
-fn tidy(reply: &str, task: &Task) -> String {
+fn tidy(reply: &str, task: &Task, raw: bool) -> String {
     let text = strip_fence(reply);
+    if raw {
+        // Words before the code.
+        return match text.lines().position(|l| l.trim_start().starts_with(".Lbody:")) {
+            Some(n) => text.lines().skip(n).map(|l| format!("{l}\n")).collect(),
+            None => text,
+        };
+    }
     let before = |n: usize| text.lines().take(n).map(|l| format!("{l}\n")).collect::<String>();
     let mut text = match text.lines().position(|l| l.trim_start().starts_with(".Lbody:")) {
         // What the assembler understands is not chatter.
