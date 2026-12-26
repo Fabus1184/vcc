@@ -138,6 +138,20 @@ impl Job {
                     let mistakes = if self.proofreader.is_some() && !may_keep && objections < RETRIES { self.mistakes() } else { None };
                     let Some(m) = mistakes else { return Ok(()) };
                     info!(remarks = m.lines().count(), "the proofreader objects");
+                    let better = self.proofreader.clone().filter(|p| objections == 1 && *p != self.chat.model);
+                    if let Some(better) = better {
+                        // Too difficult for this model: it does not get better from here on.
+                        let other = self.chat.fresh(&better)?;
+                        if self.verbose {
+                            ui::say(&format!("{} {}: {better} writes `{}' itself", ui::err(ui::YELLOW, "↻"), self.file, self.task.name));
+                        }
+                        warn!(model = better, "the proofreader writes it itself");
+                        (self.chat.model, self.chat.key) = (other.model, other.key);
+                        self.chat.messages.truncate(2);
+                        self.chat.thoughts.clear();
+                        (tries, objections, doubted) = (0, 2, false);
+                        continue;
+                    }
                     self.complain(&format!("A proofreader compared your code with the C and says:\n{m}\n\nAnswer with your complete corrected code, or with your code as it was where the proofreader is wrong."));
                     (tries, objections) = (0, objections + 1);
                 }
@@ -213,6 +227,9 @@ impl Job {
             if words.iter().any(|w| ["%rbx", "%ebx", "%bx", "%bl", "%r12", "%r13", "%r14", "%r15"].iter().any(|r| w.starts_with(r))) {
                 errors.push(format!("line {}: `{}': callee-saved registers are not saved here, use the stack frame", n + 1, code.trim()));
             }
+            if let Some(o) = operands(code).and_then(|(op, o)| o.into_iter().find(|o| !op.starts_with(['.', 'j']) && o.starts_with('-') && o.parse::<i64>().is_ok())) {
+                errors.push(format!("line {}: `{}': {o} is an address without a register; variables are at {o}(%rbp)", n + 1, code.trim()));
+            }
             if let Some(r) = trespass(code, &self.task.frame) {
                 errors.push(format!("line {}: `{}': this access is not within the {} bytes of {} at {}(%rbp)", n + 1, code.trim(), r.size, r.name, r.at));
             }
@@ -284,9 +301,8 @@ impl Job {
     }
 }
 
-/// The variable that an instruction accesses only in part or beyond its end. Without a doubt
-/// only: reading too much from an array or struct can be meant that way.
-fn trespass<'a>(code: &str, frame: &'a [Region]) -> Option<&'a Region> {
+/// An instruction and its operands.
+fn operands(code: &str) -> Option<(&str, Vec<String>)> {
     let code = code.rsplit_once(": ").map_or(code, |c| c.1).trim();
     let (op, rest) = code.split_once(char::is_whitespace)?;
     let (mut operands, mut depth) = (vec![String::new()], 0);
@@ -298,6 +314,13 @@ fn trespass<'a>(code: &str, frame: &'a [Region]) -> Option<&'a Region> {
         }
         if c == ',' && depth == 0 { operands.push(String::new()) } else { operands.last_mut().unwrap().push(c) }
     }
+    Some((op, operands))
+}
+
+/// The variable that an instruction accesses only in part or beyond its end. Without a doubt
+/// only: reading too much from an array or struct can be meant that way.
+fn trespass<'a>(code: &str, frame: &'a [Region]) -> Option<&'a Region> {
+    let (op, operands) = operands(code)?;
     let (i, at) = operands.iter().enumerate().find_map(|(i, o)| Some((i, o.strip_suffix("(%rbp)")?.parse::<i64>().ok()?)))?;
     let size = width(op, &operands)?;
     let reads = ["cmp", "test", "ucomi", "comi", "bt", "push", "div", "idiv", "fld", "fild", "call", "jmp"].iter().any(|r| op.starts_with(r)) || op.contains("mul") && operands.len() == 1;

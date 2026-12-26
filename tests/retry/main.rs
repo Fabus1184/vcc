@@ -141,6 +141,10 @@ fn lets_another_model_proofread() {
     assert!(r.asked[1].contains("medium") && !r.asked[2].contains("medium"));
     // Twice 0.25 and twice 10,000 tokens in and 2,000 out.
     assert!(r.stderr.contains("for $0.58"), "{}", r.stderr);
+    // Two corrections are enough: then it writes the function itself, and that is proofread too.
+    let r = vcc("proofread-takes-over", &["--proofreader", "claude-sonnet-5-6", "--json"], &[&returns(1), "returns 1", &returns(2), "returns 2", &returns(0), "correct"]);
+    assert!(r.ok && r.asked.len() == 6, "{:?}\n{}", r.asked, r.stderr);
+    assert!(r.asked[4].contains("claude-sonnet-5-6") && !r.asked[4].contains("returns 2"), "{}", r.asked[4]);
     let r = vcc("proofread-unknown", &["--proofreader", "claude-nope"], &[]);
     assert!(!r.ok && r.stderr.contains("no price known for claude-nope"), "{}", r.stderr);
 }
@@ -450,6 +454,7 @@ fn keeps_functions_in_bounds() {
         (".Lbody: nop\n ret\n", "leave with jmp .Lreturn"),
         (".Lbody: pushq %rax\n", "already written"),
         (".Lbody: movl $1, %r12d\n", "callee-saved"),
+        (".Lbody: movl -8, %eax\n", "-8 is an address without a register"),
         (".Lbody: nop\n .data\nx: .long 1\n", "must not define variables"),
         (".Lbody: nop\ncounter: nop\n", "`counter' exists already"),
         (".Lbody: nop\n .globl other\n .section .rodata\nx: .long y\n", "`y' is not defined anywhere"),
