@@ -3,6 +3,8 @@
 mod asm;
 mod cc;
 mod elf;
+mod f80;
+mod flow;
 mod insn;
 mod job;
 mod link;

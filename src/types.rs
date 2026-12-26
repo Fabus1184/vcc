@@ -295,6 +295,7 @@ pub fn convention(f: &Func, caller: bool) -> (String, Vec<Arrival>) {
     let mut out = String::new();
     let ret = match &*f.ret.k {
         K::Void => "nothing".into(),
+        K::Float(16) => "in %st(0)".into(),
         K::Float(_) => "in %xmm0".into(),
         K::Rec(_) => match classes(&f.ret) {
             Some(c) => {
@@ -325,7 +326,7 @@ pub fn convention(f: &Func, caller: bool) -> (String, Vec<Arrival>) {
                 text
             }
             _ => {
-                stack = stack.next_multiple_of(8);
+                stack = stack.next_multiple_of(t.align().max(8));
                 let at = stack;
                 stack += size.next_multiple_of(8);
                 arrivals.push(Arrival::Stack(at));

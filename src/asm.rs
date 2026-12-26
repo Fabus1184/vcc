@@ -26,6 +26,7 @@ pub enum Class {
     Gp(u8),
     High,
     Xmm,
+    St,
     Rip,
     Seg,
 }
@@ -470,6 +471,13 @@ impl Cur<'_> {
             return Err(format!("expected a register at `{}'", self.s));
         }
         let w = self.word();
+        if w == "st" {
+            let n = self.s.strip_prefix('(').and_then(|r| r.split_once(')')).and_then(|(n, rest)| Some((n.trim().parse::<u8>().ok().filter(|&n| n < 8)?, rest)));
+            if let Some((_, rest)) = n {
+                self.s = rest;
+            }
+            return Ok(Reg { class: Class::St, num: n.map_or(0, |n| n.0) });
+        }
         register(&w.to_lowercase()).ok_or(format!("bad register name `%{w}'"))
     }
 

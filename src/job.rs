@@ -2,6 +2,7 @@
 use crate::asm;
 use crate::cc::{Region, Task};
 use crate::elf::{Place, WRITE};
+use crate::flow;
 use crate::llm::{self, Chat};
 use crate::ui;
 use serde_json::{json, Value};
@@ -79,6 +80,7 @@ impl Job {
         // Useless answers in a row, and objections of the proofreader. They are counted apart, or
         // code that came late would go without proofreading.
         let (mut tries, mut objections, mut attempt) = (0, 0, 0);
+        let mut doubted = false;
         loop {
             attempt += 1;
             let call = info_span!("write", attempt);
@@ -124,6 +126,14 @@ impl Job {
                 Ok(asm) => {
                     self.cached = false;
                     (self.reply, self.asm) = (reply, asm);
+                    // Only once: it may well be right.
+                    let doubts = if doubted || may_keep { vec![] } else { flow::doubts(&tidy(&self.reply, &self.task), &self.task.facts) };
+                    if !doubts.is_empty() {
+                        info!(doubts = doubts.len(), first = doubts[0], "something is used before it has a value");
+                        self.complain(&format!("Following your code line by line shows:\n{}\n\nCompare it with the C, from the first statement on. Answer with your complete corrected code, or with your code as it was if the C does the same.", doubts.join("\n")));
+                        (doubted, tries) = (true, 0);
+                        continue;
+                    }
                     // After --test the test decides.
                     let mistakes = if self.proofreader.is_some() && !may_keep && objections < RETRIES { self.mistakes() } else { None };
                     let Some(m) = mistakes else { return Ok(()) };
@@ -290,7 +300,7 @@ fn trespass<'a>(code: &str, frame: &'a [Region]) -> Option<&'a Region> {
     }
     let (i, at) = operands.iter().enumerate().find_map(|(i, o)| Some((i, o.strip_suffix("(%rbp)")?.parse::<i64>().ok()?)))?;
     let size = width(op, &operands)?;
-    let reads = ["cmp", "test", "ucomi", "comi", "bt", "push", "div", "idiv", "call", "jmp"].iter().any(|r| op.starts_with(r)) || op.contains("mul") && operands.len() == 1;
+    let reads = ["cmp", "test", "ucomi", "comi", "bt", "push", "div", "idiv", "fld", "fild", "call", "jmp"].iter().any(|r| op.starts_with(r)) || op.contains("mul") && operands.len() == 1;
     let writes = i + 1 == operands.len() && !reads;
     frame.iter().find(|r| at < r.at + r.size && at + size > r.at && (at < r.at || at + size > r.at + r.size) && (writes || r.scalar && at >= r.at))
 }
@@ -308,6 +318,14 @@ fn width(op: &str, operands: &[String]) -> Option<i64> {
         return match op {
             "cvtss2sd" | "cvtsi2sdl" | "cvtsi2ssl" => Some(4),
             "cvtsd2ss" | "cvtsi2sdq" | "cvtsi2ssq" => Some(8),
+            _ => None,
+        };
+    }
+    if op.starts_with('f') {
+        return match op {
+            "flds" | "fsts" | "fstps" | "fildl" | "fistl" | "fistpl" | "fisttpl" => Some(4),
+            "fldl" | "fstl" | "fstpl" | "fildq" | "fildll" | "fistpq" | "fistpll" | "fisttpq" | "fisttpll" => Some(8),
+            "fldt" | "fstpt" => Some(10),
             _ => None,
         };
     }
@@ -348,6 +366,13 @@ fn tidy(reply: &str, task: &Task) -> String {
             text.replace_range(i..i + global.len(), &place);
             from = i + place.len();
         }
+    }
+    // A section for constants without any.
+    while let Some((rest, last)) = text.trim_end().rsplit_once('\n') {
+        if ![".section", ".text", ".align", ".data"].iter().any(|d| last.trim().split(' ').next() == Some(d)) {
+            break;
+        }
+        text = format!("{rest}\n");
     }
     text
 }

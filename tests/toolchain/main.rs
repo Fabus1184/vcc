@@ -164,6 +164,24 @@ fn encodes_like_gas() {
         add(format!("{op} $4, %xmm3\n{op} $4, %xmm13"));
     }
     add("movhlps %xmm1, %xmm9\nmovlhps %xmm8, %xmm2\npushq $5\npushq $500\npushq $sym\npushq 8(%rax)\npopq (%rbx)\ncall ext\ncall undefined\ncall undefined@PLT\njmp undefined\njmp local\ncall *sym(%rip)\njmp *sym(,%rax,8)\ncall *8(%rax)\nret\nret $8\nleave\nnop\nnopw 0(%rax,%rax,1)\nint $3\nint $0x80\nsyscall\ncltq\ncqto\ncltd\ncwtl\nrep stosq\nrep movsb\nrepe cmpsb\nrepne scasb\nlock incl (%rax)\nmfence\npause\nendbr64\nud2\nmovl $sym, %edi\nmovl $sym+4, 8(%rsp)\ncmpq $sym, %rax\nbtsq $3, (%rax)\nmovb %ah, (%rax)\nmovb $1, %dh\nmovl $'a', %eax\nmovl $'\\n', %eax\nmovl $(1 << 4) + 3, %eax".into());
+    for op in "flds fldl fldt fsts fstl fstps fstpl fstpt filds fildl fildq fildll fists fistl fistps fistpl fistpq fistpll fisttps fisttpl fisttpq fisttpll fldcw fnstcw fstcw fnstsw fstsw fadds faddl fmuls fmull fsubs fsubl fsubrs fsubrl fdivs fdivl fdivrs fdivrl fcoms fcompl fiadds fiaddl fimull fisubl fisubrl fidivl fidivrs".split(' ') {
+        add(format!("{op} -16(%rbp)\n{op} sym(%rip)\n{op} 8(%r9,%rcx,4)"));
+    }
+    for op in "fnop fchs fabs ftst fxam fld1 fldl2t fldl2e fldpi fldlg2 fldln2 fldz f2xm1 fyl2x fptan fpatan fxtract fprem1 fdecstp fincstp fprem fyl2xp1 fsqrt fsincos frndint fscale fsin fcos fninit finit fnclex fwait fucompp fcompp fxch faddp fmulp fsubp fsubrp fdivp fdivrp fucom fucomp fucomip".split(' ') {
+        add(op.into());
+    }
+    for i in [0, 1, 7] {
+        for op in ["fld", "fst", "fstp", "ffree", "fxch", "fadd", "fsub", "fsubr", "fmul", "fdiv", "fdivr", "fucom", "fucomp"] {
+            add(format!("{op} %st({i})"));
+        }
+        for op in ["fadd", "fsub", "fsubr", "fmul", "fdiv", "fdivr"] {
+            add(format!("{op} %st({i}), %st\n{op} %st, %st({i})\n{op}p %st, %st({i})"));
+        }
+        for op in ["fucomi", "fcomi", "fucomip", "fcomip", "fcmovb", "fcmove", "fcmovbe", "fcmovu", "fcmovnb", "fcmovne", "fcmovnbe", "fcmovnu"] {
+            add(format!("{op} %st({i}), %st"));
+        }
+    }
+    add("fnstsw %ax\nfstp %st".into());
     // Branch relaxation around the 127-byte limit, in both directions.
     for n in [120, 125, 126, 127, 128, 130] {
         add(format!("jmp 1f\n.skip {n}, 0x90\n1:\nje 1b\n2: .skip {n}, 0x90\njne 2b\njmp 2b"));
@@ -198,7 +216,7 @@ fn rejects_bad_assembly() {
         ("movq %eax, %rbx", "size"),
         ("movl %eax", "operand"),
         ("frobnicate %rax", "unknown instruction"),
-        ("fldt (%rax)", "unknown instruction"),
+        ("vaddsd %xmm0, %xmm1, %xmm2", "unknown instruction"),
         ("mov $1, (%rax)", "suffix"),
         ("movq (%rax), (%rbx)", "memory"),
         ("addq $0x123456789, %rax", "32 bits"),

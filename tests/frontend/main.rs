@@ -77,7 +77,7 @@ fn rejects_bad_c() {
         ("o->x;", "incomplete"),
         ("*(void *)p;", "void pointer"),
         ("int v[n];", "variable-length"),
-        ("long double v = 1;", "long double"),
+        ("typedef struct { long double f; } w; w v = { 1 }; void take(w); take(v);", "with a long double in it by value"),
         ("int v[2] = { 1, 2, 3 };", "too many initialisers"),
         ("struct s v = { .z = 1 };", "no member `z'"),
         ("if (s) n = 1;", "condition"),
@@ -217,7 +217,7 @@ fn low_level_c_means_the_same() {
     let d = dir("low");
     let tests = PathBuf::from(DIR).parent().unwrap().to_path_buf();
     let programs = ["hello", "mandelbrot", "floats", "brainfuck", "lists", "mix", "numbers", "sort", "bits", "calc", "chess", "lisp"];
-    let mut jobs = vec![("low".to_string(), format!("{DIR}/low.c"))];
+    let mut jobs: Vec<_> = ["low", "ld"].iter().map(|p| (p.to_string(), format!("{DIR}/{p}.c"))).collect();
     jobs.extend(programs.iter().map(|p| (p.to_string(), tests.join(format!("{p}.c")).display().to_string())));
     std::thread::scope(|s| {
         for (name, source) in &jobs {

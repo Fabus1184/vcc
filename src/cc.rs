@@ -1,9 +1,12 @@
 //! The front end: parses and type-checks C, lays out all data, and turns every
 //! function into a self-contained task for the model. Function bodies stay C.
+use crate::f80::F80;
+use crate::flow::{Callee, Facts};
 use crate::pp::{CTok, Kind};
 use crate::low::{self, Addr, Low, Text};
 use crate::types::*;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -35,6 +38,7 @@ pub struct Task {
     /// Symbols from outside the function that it may use.
     pub symbols: BTreeSet<String>,
     pub frame: Vec<Region>,
+    pub facts: Facts,
 }
 
 /// Where a variable is in the stack frame.
@@ -86,6 +90,8 @@ struct Data {
 enum Val {
     I(i64),
     F(f64),
+    /// A long double that no double can hold.
+    L(F80),
     A(String, i64),
 }
 
@@ -210,6 +216,22 @@ fn wrap(v: i64, t: &Ty) -> i64 {
     }
 }
 
+fn long_double(x: F80) -> Val {
+    let f = x.to_double();
+    if F80::double(f) == x { Val::F(f) } else { Val::L(x) }
+}
+
+/// A floating-point constant in memory.
+fn float_bytes(v: &Val, size: u64) -> Vec<u8> {
+    match (v, size) {
+        (Val::L(x), _) => x.bytes(),
+        (Val::F(f), 16) => F80::double(*f).bytes(),
+        (Val::F(f), 4) => (*f as f32).to_le_bytes().to_vec(),
+        (Val::F(f), _) => f.to_le_bytes().to_vec(),
+        _ => vec![0; size as usize],
+    }
+}
+
 /// Constant conversion.
 fn convert(v: Option<Val>, from: &Ty, to: &Ty) -> Option<Val> {
     Some(match (v?, to.is_float()) {
@@ -217,6 +239,14 @@ fn convert(v: Option<Val>, from: &Ty, to: &Ty) -> Option<Val> {
         (Val::F(f), false) if matches!(*to.k, K::Bool) => Val::I((f != 0.0) as i64),
         (Val::F(f), false) if to.size() == Some(8) && !to.is_signed() => Val::I(f as u64 as i64),
         (Val::F(f), false) => Val::I(wrap(f as i64, to)),
+        (Val::L(x), true) => match to.size() {
+            Some(16) => Val::L(x),
+            Some(4) => Val::F(x.to_float() as f64),
+            _ => Val::F(x.to_double()),
+        },
+        (Val::L(_), false) if matches!(*to.k, K::Bool) => Val::I(1),
+        (Val::L(x), false) => Val::I(wrap(x.to_int(), to)),
+        (Val::I(i), true) if to.size() == Some(16) => long_double(if from.size() == Some(8) && !from.is_signed() { F80::int(i as u64) } else { F80::signed(i) }),
         (Val::I(i), true) => {
             let f = if from.size() == Some(8) && !from.is_signed() { i as u64 as f64 } else { i as f64 };
             Val::F(if to.size() == Some(4) { if from.is_signed() || from.size() != Some(8) { i as f32 as f64 } else { i as u64 as f32 as f64 } } else { f })
@@ -641,7 +671,7 @@ impl Parser {
         if let Some(Val::F(f)) = convert(e.v.clone(), &e.ty, t).filter(|_| t.is_float()) {
             // The constant is known, so nothing has to be converted when the program runs.
             if matches!(e.v, Some(Val::I(_))) || e.is_literal() && from != to {
-                if f.is_finite() && to <= 8 {
+                if f.is_finite() && (to <= 8 || f.abs() < 1e15 && f.fract() == 0.0) {
                     return self.float(f, to);
                 }
             }
@@ -657,7 +687,12 @@ impl Parser {
     }
     /// A floating-point constant.
     fn float(&mut self, f: f64, size: u64) -> Text {
-        let (name, bytes) = if size == 4 { (format!("{:?}f", f as f32), (f as f32).to_le_bytes().to_vec()) } else { (format!("{f:?}"), f.to_le_bytes().to_vec()) };
+        let name = match size {
+            4 => format!("{:?}f", f as f32),
+            16 => format!("{f:?}L"),
+            _ => format!("{f:?}"),
+        };
+        let bytes = float_bytes(&Val::F(f), size);
         let p = if name.starts_with('-') { low::UNARY } else { low::POST };
         self.known_float(&name, bytes);
         (name, p)
@@ -1292,6 +1327,7 @@ impl Parser {
         for (i, (name, t)) in f.params.iter().enumerate() {
             let Some(name) = name else { return self.err_at(at, "a parameter has no name") };
             self.complete(t, at)?;
+            self.usable(t, at)?;
             self.by_value(t);
             let low = self.name(usize::MAX - i, name);
             self.bind(name, Entity::Local(t.clone(), low.clone()));
@@ -1300,6 +1336,7 @@ impl Parser {
         self.by_value(&f.ret);
         if !f.ret.is_void() {
             self.complete(&f.ret, at)?;
+            self.usable(&f.ret, at)?;
         }
         self.i += 1;
         self.block(|p| {
@@ -1324,9 +1361,6 @@ impl Parser {
         self.no_vla(t, at)?;
         if t.size().is_none() {
             return self.err_at(at, format!("`{}' is an incomplete type", t.decl("")));
-        }
-        if matches!(*t.k, K::Float(16)) {
-            return self.err_at(at, "long double is not supported");
         }
         Ok(())
     }
@@ -1880,6 +1914,7 @@ impl Parser {
             let known = |e: &Ex| match e.v {
                 Some(Val::I(i)) => Some(i != 0),
                 Some(Val::F(f)) => Some(f != 0.0),
+                Some(Val::L(_)) => Some(true),
                 Some(Val::A(..)) => Some(true),
                 None => None,
             };
@@ -1974,6 +2009,10 @@ impl Parser {
                         _ => a >= b,
                     }), text);
                 }
+                // It would have to be rounded like a long double.
+                if t.size() == Some(16) {
+                    return Ok(rvalue(t, None).low(text));
+                }
                 let v = match op {
                     "+" => a + b,
                     "-" => a - b,
@@ -1981,6 +2020,23 @@ impl Parser {
                     _ => a / b,
                 };
                 convert(Some(Val::F(v)), &t, &t)
+            }
+            (Some(a @ (Val::F(_) | Val::L(_))), Some(b @ (Val::F(_) | Val::L(_)))) if compare => {
+                let wide = |v| match v {
+                    Val::L(x) => x,
+                    Val::F(f) => F80::double(f),
+                    _ => unreachable!(),
+                };
+                let (a, b) = (wide(a), wide(b));
+                let o = a.order(b);
+                return truth(Some(match op {
+                    "==" => o == Some(Ordering::Equal),
+                    "!=" => o != Some(Ordering::Equal),
+                    "<" => o == Some(Ordering::Less),
+                    ">" => o == Some(Ordering::Greater),
+                    "<=" => matches!(o, Some(Ordering::Less | Ordering::Equal)),
+                    _ => matches!(o, Some(Ordering::Greater | Ordering::Equal)),
+                }), text);
             }
             (Some(Val::I(a)), Some(Val::I(b))) => {
                 if compare {
@@ -2024,10 +2080,10 @@ impl Parser {
         if compare { truth(None, text) } else { Ok(rvalue(t, v).low(text)) }
     }
 
-    /// Values the assembler has no instructions for.
+    /// Small structs with a long double travel on the x87 stack, which nobody ever needs.
     fn usable(&self, t: &Ty, at: usize) -> Res<()> {
-        if self.body.is_some() && self.unevaluated == 0 && matches!(*t.k, K::Float(16)) {
-            return self.err_at(at, "long double is not supported");
+        if self.body.is_some() && self.unevaluated == 0 && t.record().is_some() && t.size() == Some(16) && classes(t).is_none() && t.align() == 16 {
+            return self.err_at(at, "passing a struct this small with a long double in it by value is not supported");
         }
         Ok(())
     }
@@ -2101,6 +2157,7 @@ impl Parser {
                     let v = match e.v {
                         Some(Val::I(i)) => Some(Val::I((i == 0) as i64)),
                         Some(Val::F(f)) => Some(Val::I((f == 0.0) as i64)),
+                        Some(Val::L(_)) => Some(Val::I(0)),
                         Some(Val::A(..)) => Some(Val::I(0)),
                         None => None,
                     };
@@ -2117,13 +2174,20 @@ impl Parser {
                     text = (format!("{op}{space}{}", low::paren(&text, low::UNARY)), low::UNARY);
                 }
                 // `-2.9` is one constant for the model, or it may forget the minus.
-                if let (true, true, Some(Val::F(f))) = (t.is_float() && op == "-", e.is_literal() && !e.text().0.starts_with('-'), &e.v) {
-                    let bytes = if t.size() == Some(4) { (-*f as f32).to_le_bytes().to_vec() } else { (-f).to_le_bytes().to_vec() };
-                    self.known_float(&text.0, bytes);
+                if t.is_float() && op == "-" && e.is_literal() && !e.text().0.starts_with('-') {
+                    let negative = match &e.v {
+                        Some(Val::F(f)) => Some(Val::F(-f)),
+                        Some(Val::L(x)) => Some(Val::L(x.neg())),
+                        _ => None,
+                    };
+                    if let Some(v) = negative {
+                        self.known_float(&text.0, float_bytes(&v, t.size().unwrap_or(8)));
+                    }
                 }
                 let v = match (op.as_str(), convert(e.v, &e.ty, &t)) {
                     ("-", Some(Val::I(i))) => Some(Val::I(wrap(i.wrapping_neg(), &t))),
                     ("-", Some(Val::F(f))) => Some(Val::F(-f)),
+                    ("-", Some(Val::L(x))) => Some(Val::L(x.neg())),
                     ("~", Some(Val::I(i))) => Some(Val::I(wrap(!i, &t))),
                     (_, v) => v,
                 };
@@ -2290,6 +2354,7 @@ impl Parser {
                 None if a.ty.is_void() => return self.err_at(here, "a void value cannot be an argument"),
                 None => {}
             }
+            let wide = float(a.ty.size().unwrap_or(8).max(8) as u8);
             let text = match sig.params.get(n) {
                 _ if a.ty.record().is_some() => {
                     self.by_value(&a.ty);
@@ -2297,20 +2362,25 @@ impl Parser {
                     whole(&a.ty, &a.text())
                 }
                 Some((_, p)) => low::paren(&self.to(&a, p), low::ASSIGN),
-                None if a.ty.is_float() => low::paren(&self.to(&a, &float(8)), low::ASSIGN),
+                None if a.ty.is_float() => low::paren(&self.to(&a, &wide), low::ASSIGN),
                 None if a.ty.pointee().is_some() && matches!(a.v, Some(Val::I(_))) => format!("(void *){}", low::paren(&a.text(), low::UNARY)),
                 None => low::paren(&a.text(), low::ASSIGN),
             };
             let passed = match sig.params.get(n) {
                 Some((_, p)) => p.clone(),
-                None if a.ty.is_float() => float(8),
+                None if a.ty.is_float() => wide,
                 None => a.ty.clone(),
             };
             types.push((None, passed));
             args.push(text);
             n += 1;
             // An upper bound: small structs may fit into registers.
-            outgoing += if a.ty.record().is_some() { a.ty.size().unwrap_or(0).next_multiple_of(8) } else if n > 6 { 8 } else { 0 };
+            outgoing += match a.ty.size().unwrap_or(0).next_multiple_of(8) {
+                size if a.ty.align() == 16 => size + 8,
+                size if a.ty.record().is_some() => size,
+                _ if n > 6 => 8,
+                _ => 0,
+            };
             if !self.eat(",") {
                 break;
             }
@@ -2324,7 +2394,15 @@ impl Parser {
             b.outgoing = b.outgoing.max(outgoing);
         }
         // Where the parts of structs go.
-        let arrivals = convention(&Func { ret: sig.ret.clone(), params: types, variadic: false, proto: true }, true).1;
+        let sent = Func { ret: sig.ret.clone(), params: types, variadic: false, proto: true };
+        let arrivals = convention(&sent, true).1;
+        if sent.params.iter().any(|p| matches!(*p.1.k, K::Float(16))) {
+            for (i, a) in arrivals.iter().enumerate().filter(|(i, _)| !structs.iter().any(|s| s.0 == *i)) {
+                if let Arrival::Stack(at) = a {
+                    args[i] = low::both(&args[i], &format!("{{{at}(%rsp) = {}}}", args[i]));
+                }
+            }
+        }
         for (i, e) in structs.iter().filter(|s| low::pure(&s.1.text().0)) {
             let moves = match &arrivals[*i] {
                 Arrival::Regs(regs) => parts(&e.ty, &e.place(), regs).into_iter().map(|(m, r)| format!("{r} = {m}")).collect::<Vec<_>>().join(", "),
@@ -2343,16 +2421,16 @@ impl Parser {
                 Some(b) if !hex || l.contains('p') => (b, if l.ends_with('f') { 4 } else { 16 }),
                 _ => (l.as_str(), 8),
             };
-            let v = if hex { hex_float(&body[2..]) } else { body.parse::<f64>().ok() };
-            let Some(mut v) = v else { return self.err_at(at, format!("bad number `{s}'")) };
-            if size == 4 && !hex {
-                v = body.parse::<f32>().unwrap() as f64;
-            }
+            let v = match size {
+                _ if hex => hex_float(&body[2..]).map(|x| if size == 16 { long_double(x) } else { Val::F(x.to_double()) }),
+                16 => F80::parse(body).map(long_double),
+                4 => body.parse::<f32>().ok().map(|f| Val::F(f as f64)),
+                _ => body.parse::<f64>().ok().map(Val::F),
+            };
+            let Some(v) = v else { return self.err_at(at, format!("bad number `{s}'")) };
             let t = float(size);
-            self.usable(&t, at)?;
-            let bytes = if size == 4 { (v as f32).to_le_bytes().to_vec() } else { v.to_le_bytes().to_vec() };
-            self.known_float(s, bytes);
-            return Ok(rvalue(t, Some(Val::F(v))).low((s.to_string(), low::POST)));
+            self.known_float(s, float_bytes(&v, size as u64));
+            return Ok(rvalue(t, Some(v)).low((s.to_string(), low::POST)));
         }
         let body = l.trim_end_matches(['u', 'l']);
         let suffix = &l[body.len()..];
@@ -2770,9 +2848,7 @@ impl Parser {
                 d.put(off, &new.to_le_bytes()[..size]);
             }
             (Some(Val::I(v)), None) => d.put(off, &v.to_le_bytes()[..size]),
-            (Some(Val::F(f)), None) if size == 4 => d.put(off, &(f as f32).to_le_bytes()),
-            (Some(Val::F(f)), None) if size == 8 => d.put(off, &f.to_le_bytes()),
-            (Some(Val::F(_)), None) => return self.err_at(at, "long double is not supported"),
+            (Some(v @ (Val::F(_) | Val::L(_))), None) => d.put(off, &float_bytes(&v, size as u64)),
             (Some(Val::A(s, o)), None) => {
                 d.put(off, &[0; 8]);
                 d.relocs.insert(off, (s, o));
@@ -2994,7 +3070,7 @@ impl Parser {
                 let size = t.size().unwrap_or(0);
                 // Only how it is passed matters.
                 let parts: String = match classes(t) {
-                    None => format!("char bytes[{size}]; "),
+                    None => format!("_Alignas({}) char bytes[{size}]; ", t.align()),
                     Some(c) => c.iter().enumerate().map(|(i, sse)| match (sse, size - i as u64 * 8) {
                         (true, 8..) => format!("double p{i}; "),
                         (true, _) => format!("float p{i}; "),
@@ -3058,15 +3134,36 @@ impl Parser {
         section("Stack frame, already set up, with the parameters stored in it:", frame);
         section("Already written around your code:", vec![format!("{name}:\n{enter}.Lbody:\n    # your code, from the first statement on\n.Lreturn:\n{leave}")]);
         let (mut fns, mut vars, mut symbols) = (vec![], vec![], BTreeSet::from([name.clone()]));
+        let mut facts = Facts::default();
+        // What the frame holds already are the parameters.
+        facts.registers = arrivals.iter().flat_map(|a| if let Arrival::Regs(r) = a { r.clone() } else { vec![] }).collect();
+        if f.sig.variadic {
+            facts.registers.extend(INT_REGS.iter().map(|r| r.to_string()).chain((0..8).map(|i| format!("xmm{i}"))));
+            facts.registers.push("rax".into());
+        }
+        facts.empty = regions.iter().filter(|r| r.scalar && r.at < 0 && !f.sig.params.iter().any(|p| p.0.as_deref() == Some(&*r.name))).map(|r| (r.at, r.name.clone())).collect();
         for &i in b.globals.values() {
             let u = &self.globals[i];
             symbols.insert(u.sym.clone());
+            if let Some(sig) = u.ty.func() {
+                let regs: Vec<String> = convention(sig, true).1.into_iter().flat_map(|a| if let Arrival::Regs(r) = a { r } else { vec![] }).collect();
+                let floats = regs.iter().filter(|r| r.starts_with('x')).count();
+                let hidden = classes(&sig.ret).is_none() && sig.ret.record().is_some();
+                let result = match &*sig.ret.k {
+                    K::Void | K::Float(16) => vec![],
+                    K::Float(_) => vec!["xmm0".to_string()],
+                    K::Rec(_) if !hidden => result_regs(&sig.ret).unwrap_or_default(),
+                    _ => vec!["rax".to_string()],
+                };
+                facts.calls.insert(u.sym.clone(), Callee { ints: regs.len() - floats + hidden as usize, floats, variadic: sig.variadic, result });
+            }
             match u.ty.func() {
                 Some(sig) => {
                     fns.push(format!("  {};\n", low::signature(sig, &u.sym, false)));
                     let floats = sig.params.iter().filter(|p| p.1.is_float()).count();
                     let mixed = floats > 0 && floats < sig.params.len();
-                    if i != f.global && (mixed || sig.ret.record().is_some() || sig.params.iter().any(|p| p.1.record().is_some())) {
+                    let long = |t: &Ty| matches!(*t.k, K::Float(16));
+                    if i != f.global && (mixed || long(&sig.ret) || sig.params.iter().any(|p| long(&p.1)) || sig.ret.record().is_some() || sig.params.iter().any(|p| p.1.record().is_some())) {
                         fns.push(convention(sig, true).0.lines().map(|l| format!("    {l}\n")).collect());
                     }
                 }
@@ -3090,7 +3187,7 @@ impl Parser {
         section("String literals, already in memory at these labels:", lines);
         let mut lines = vec![];
         for (i, (spelling, bytes)) in b.floats.iter().filter(|c| low::mentions(&b.text, &c.0)).enumerate() {
-            lines.push(format!("  .Lflt{i}: {spelling}  ({})\n", if bytes.len() == 4 { "float" } else { "double" }));
+            lines.push(format!("  .Lflt{i}: {spelling}  ({})\n", match bytes.len() { 4 => "float", 16 => "long double", _ => "double" }));
             constants += &format!("    .align {}\n.Lflt{i}:\n{}", bytes.len(), emit_bytes(bytes));
         }
         section("Floating-point constants, already in memory at these labels:", lines);
@@ -3102,10 +3199,13 @@ impl Parser {
         if b.varargs {
             section("A va_list is 24 bytes:", vec!["  offset 0: unsigned int gp_offset\n  offset 4: unsigned int fp_offset\n  offset 8: void *overflow_arg_area\n  offset 16: void *reg_save_area\n".into()]);
         }
+        if p.contains("long double") {
+            p += LONG_DOUBLE;
+        }
         if !constants.is_empty() {
             constants = format!("    .section .rodata\n{constants}");
         }
-        Task { name, global: !g.is_static, prompt: p, lines: c.lines().count() + 2, enter, leave, constants, symbols, frame: regions }
+        Task { name, global: !g.is_static, prompt: p, lines: c.lines().count() + 2, enter, leave, constants, symbols, frame: regions, facts }
     }
 }
 
@@ -3122,11 +3222,26 @@ impl Data {
     }
 }
 
-fn hex_float(s: &str) -> Option<f64> {
+/// Only for the functions that need it.
+const LONG_DOUBLE: &str = "
+A long double is an 80-bit x87 number in 16 bytes of memory. Use the x87 stack for it, and only for it:
+  load, from memory only (store registers in a free slot first): fldt (long double), fldl (double), flds (float), fildl (int), fildll (long)
+  an unsigned int is extended to a long before; an unsigned long needs 18446744073709551616.0 added if fildll took it for negative
+  store and pop: fstpt, fstpl, fstps; as an integer, truncated: fisttpl (int), fisttpll (long)
+  a op b: fldt a; fldt b; then for a + b faddp, a * b fmulp, a - b fsubrp, a / b fdivrp, each with %st, %st(1)
+  (this is right in AT&T syntax: after these loads fsubp gives b - a and fdivp b / a); -a: fchs
+  compare a with b: fldt b; fldt a; fucomip %st(1), %st; fstp %st(0); then the flags are as after ucomisd b, a
+  as an argument it takes 16 bytes on the stack at a multiple of 16, also for variadic functions, and does not count in %al
+  as a result it is in %st(0)
+  va_arg takes it from overflow_arg_area rounded up to a multiple of 16 and moves that on by 16
+  the x87 stack must be empty at every call and at the end, except for the result
+";
+
+fn hex_float(s: &str) -> Option<F80> {
     let (m, e) = s.split_once('p')?;
     let (i, f) = m.split_once('.').unwrap_or((m, ""));
     let digits = u64::from_str_radix(&format!("{i}{f}"), 16).ok()?;
-    Some(digits as f64 * 2f64.powi(e.parse::<i32>().ok()? - 4 * f.len() as i32))
+    F80::scaled(digits, e.parse::<i32>().ok()?.checked_sub(4 * f.len() as i32)?)
 }
 
 fn emit_bytes(b: &[u8]) -> String {

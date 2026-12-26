@@ -7,7 +7,7 @@
 
 Every cost goes to costs.csv, so that `tests/table.py --costs` can add them up.
 """
-import argparse, collections, concurrent.futures, csv, datetime, hashlib, io, json, pathlib, re, subprocess, sys, tarfile, urllib.request
+import argparse, collections, concurrent.futures, csv, datetime, hashlib, io, json, pathlib, re, subprocess, sys, tarfile, urllib.request, zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TESTS, OUT, README, COSTS = ROOT / 'tests', ROOT / 'target/table', ROOT / 'README.md', ROOT / 'costs.csv'
@@ -15,14 +15,32 @@ TESTS, OUT, README, COSTS = ROOT / 'tests', ROOT / 'target/table', ROOT / 'READM
 BIG = {
     'cJSON': ('https://github.com/DaveGamble/cJSON/archive/refs/tags/v1.7.18.tar.gz', r'[^/]+/(cJSON\.[ch])', '21a3f4fc9ca410611885a6c54041b1277e76ac27a4e8c9fb251153ad7dcaba28'),
     'zlib': ('https://github.com/madler/zlib/archive/refs/tags/v1.2.11.tar.gz', r'[^/]+/([^/]+\.[ch])', '66e1ffa48ddb42f2a53a0b7cdb6b257837e7f8613a783a600e0e7c981be2ba38'),
+    'chibicc': ('https://github.com/rui314/chibicc/archive/90d1f7f199cc55b13c7fdb5839d1409806633fdb.tar.gz', r'[^/]+/((?:include/|test/)?[^/]+\.[ch])', '96612c02bdcb1a9d2d672b3cbb3523112f999ed56af889a1b51a321455c38abf'),
+    'Doom': ('https://github.com/ozkl/doomgeneric/archive/e257a09527062bfb986b6e5e0780839b6cbd5b71.tar.gz', r'[^/]+/doomgeneric/(?!doomgeneric_|.*(?:allegro|sdl).*\.c|gusconf\.c|mus2mid\.c|icon\.c)([^/]+\.[ch])', '7b0c36c4b7040e23e42acd7ca1605c3a3bf5a6d9d0e858ac55b5932054651440'),
     'Lua': ('https://www.lua.org/ftp/lua-5.4.9.tar.gz', r'[^/]+/src/(?!luac\.c)([^/]+\.[ch])', 'e40bfbe8e4be43ba8e8273f1cfb0fabd7caa94bfdbdbb247030201671a50bdd6'),
 }
 
 
+# Free levels, pictures and sounds for Doom: address, file in the archive, its hash.
+FREEDOOM = ('https://github.com/freedoom/freedoom/releases/download/v0.13.0/freedoom-0.13.0.zip', 'freedoom-0.13.0/freedoom1.wad', '7323bcc168c5a45ff10749b339960e98314740a734c30d4b9f3337001f9e703d')
+
+
+def freedoom():
+    url, name, sha = FREEDOOM
+    file = OUT / 'src/freedoom1.wad'
+    if not file.exists():
+        print('fetching', url)
+        with urllib.request.urlopen(url, timeout=60) as r, zipfile.ZipFile(io.BytesIO(r.read())) as z:
+            file.write_bytes(z.read(name))
+    if hashlib.sha256(file.read_bytes()).hexdigest() != sha:
+        sys.exit(f'{file} is not the one this script knows')
+    return file
+
+
 def digest(folder):
     h = hashlib.sha256()
-    for f in sorted(folder.glob('*.[ch]')):
-        h.update(f.name.encode() + b'\0' + f.read_bytes())
+    for f in sorted(folder.rglob('*.[ch]')):
+        h.update(str(f.relative_to(folder)).encode() + b'\0' + f.read_bytes())
     return h.hexdigest()
 
 
@@ -35,6 +53,7 @@ def fetch(name):
             folder.mkdir(parents=True)
             for m in tar:
                 if m.isfile() and (found := re.fullmatch(wanted, m.name)):
+                    (folder / found[1]).parent.mkdir(parents=True, exist_ok=True)
                     (folder / found[1]).write_bytes(tar.extractfile(m).read())
     if digest(folder) != sha:
         sys.exit(f'{folder} is not the {name} this script knows')
@@ -53,6 +72,18 @@ def run(program, *args, folder=TESTS):
         return None, b''
 
 
+def compiles_alike(program, src):
+    """A compiler: it must write the same assembly as when gcc builds it, for its tests and for itself."""
+    reference = OUT / 'chibicc.gcc'
+    subprocess.run(['gcc', '-w', '-o', reference, *sorted(src.glob('*.c'))], check=True)
+    files = sorted(src.glob('*.c')) + sorted(src.glob('test/*.c'))
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        output = lambda f: [run(p, '-S', '-o', '-', '-Iinclude', '-Itest', str(f.relative_to(src)), folder=src) for p in (reference, program)]
+        # One of them contains the time, and between the two runs a new second may begin.
+        same = lambda f: any(a == b and a[0] == 0 for a, b in (output(f) for _ in range(3)))
+        return all(pool.map(same, files))
+
+
 def job(name):
     """What to compile, and whether the result is right."""
     if name == 'cJSON':
@@ -63,6 +94,15 @@ def job(name):
         src = fetch(name)
         want = (TESTS / 'zlib/main.expected').read_bytes()
         return [*sorted(src.glob('*.c')), TESTS / 'zlib/main.c', f'-I{src}', '-DHAVE_UNISTD_H'], lambda p: run(p) == (0, want)
+    if name == 'chibicc':
+        src = fetch(name)
+        return sorted(src.glob('*.c')), lambda p: compiles_alike(p, src)
+    if name == 'Doom':
+        src, wad = fetch(name), freedoom()
+        want = (TESTS / 'doom/main.expected').read_bytes()
+        flags = [f'-I{src}', '-DNORMALUNIX', '-DLINUX', '-D_DEFAULT_SOURCE', '-lm']
+        seen = lambda p: b''.join(l for l in run(p, '-iwad', wad.name, folder=wad.parent)[1].splitlines(True) if l[:1].isdigit())
+        return [*sorted(src.glob('*.c')), TESTS / 'doom/main.c', *flags], lambda p: seen(p) == want
     if name == 'Lua':
         scripts = sorted((TESTS / 'lua').glob('*.lua'))
         return [*sorted(fetch(name).glob('*.c')), '-lm'], lambda p: all(run(p, s.name, folder=TESTS / 'lua')[1] == s.with_suffix('.expected').read_bytes() for s in scripts)

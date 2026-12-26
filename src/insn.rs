@@ -1,4 +1,4 @@
-//! x86-64 instruction encoding: integer instructions and SSE2, no x87 or AVX.
+//! x86-64 instruction encoding: integer instructions, SSE2 and x87, no AVX.
 use crate::asm::*;
 use crate::elf::Res;
 
@@ -294,6 +294,9 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[Op], star: bool) -> Res<()> {
     if let Some(r) = sse(a, mn, ops) {
         return r;
     }
+    if let Some(r) = x87(a, mn, ops) {
+        return r;
+    }
     if let Some(r) = extend(a, mn, ops) {
         return r;
     }
@@ -305,7 +308,128 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[Op], star: bool) -> Res<()> {
             return r;
         }
     }
-    Err(format!("unknown instruction `{mn}' (this assembler knows integer instructions and SSE2, not x87 or AVX)"))
+    Err(format!("unknown instruction `{mn}' (this assembler knows integer instructions, SSE2 and x87, not AVX)"))
+}
+
+/// x87 without operands: the second byte after d9.
+const X87: &[(&str, u8)] = &[
+    ("fnop", 0xd0), ("fchs", 0xe0), ("fabs", 0xe1), ("ftst", 0xe4), ("fxam", 0xe5), ("fld1", 0xe8), ("fldl2t", 0xe9), ("fldl2e", 0xea),
+    ("fldpi", 0xeb), ("fldlg2", 0xec), ("fldln2", 0xed), ("fldz", 0xee), ("f2xm1", 0xf0), ("fyl2x", 0xf1), ("fptan", 0xf2), ("fpatan", 0xf3),
+    ("fxtract", 0xf4), ("fprem1", 0xf5), ("fdecstp", 0xf6), ("fincstp", 0xf7), ("fprem", 0xf8), ("fyl2xp1", 0xf9), ("fsqrt", 0xfa),
+    ("fsincos", 0xfb), ("frndint", 0xfc), ("fscale", 0xfd), ("fsin", 0xfe), ("fcos", 0xff),
+];
+
+/// x87 with memory: opcode and /digit.
+const X87_MEM: &[(&str, u8, u8)] = &[
+    ("flds", 0xd9, 0), ("fldl", 0xdd, 0), ("fldt", 0xdb, 5), ("fsts", 0xd9, 2), ("fstl", 0xdd, 2), ("fstps", 0xd9, 3), ("fstpl", 0xdd, 3), ("fstpt", 0xdb, 7),
+    ("filds", 0xdf, 0), ("fildl", 0xdb, 0), ("fildq", 0xdf, 5), ("fildll", 0xdf, 5), ("fists", 0xdf, 2), ("fistl", 0xdb, 2),
+    ("fistps", 0xdf, 3), ("fistpl", 0xdb, 3), ("fistpq", 0xdf, 7), ("fistpll", 0xdf, 7),
+    ("fisttps", 0xdf, 1), ("fisttpl", 0xdb, 1), ("fisttpq", 0xdd, 1), ("fisttpll", 0xdd, 1),
+    ("fldcw", 0xd9, 5), ("fnstcw", 0xd9, 7), ("fnstsw", 0xdd, 7),
+];
+
+/// x87 with %st(i): the operand comes first, alone, or last.
+const X87_REG: &[(&str, u8, u8)] = &[
+    ("fld", 0xd9, 0xc0), ("fxch", 0xd9, 0xc8), ("fst", 0xdd, 0xd0), ("fstp", 0xdd, 0xd8), ("ffree", 0xdd, 0xc0),
+    ("fucom", 0xdd, 0xe0), ("fucomp", 0xdd, 0xe8), ("fcom", 0xd8, 0xd0), ("fcomp", 0xd8, 0xd8),
+    ("fucomi", 0xdb, 0xe8), ("fcomi", 0xdb, 0xf0), ("fucomip", 0xdf, 0xe8), ("fcomip", 0xdf, 0xf0),
+    ("fcmovb", 0xda, 0xc0), ("fcmove", 0xda, 0xc8), ("fcmovbe", 0xda, 0xd0), ("fcmovu", 0xda, 0xd8),
+    ("fcmovnb", 0xdb, 0xc0), ("fcmovne", 0xdb, 0xc8), ("fcmovnbe", 0xdb, 0xd0), ("fcmovnu", 0xdb, 0xd8),
+];
+
+fn x87(a: &mut Asm, mn: &str, ops: &[Op]) -> Option<Res<()>> {
+    if !mn.starts_with('f') {
+        return None;
+    }
+    let st = |o: &Op| if let Op::Reg(Reg { class: Class::St, num }) = o { Some(*num) } else { None };
+    // fstcw and the like are their fn... with a wait before it.
+    let (wait, mn) = match mn {
+        "fstcw" => (true, "fnstcw"),
+        "fstsw" => (true, "fnstsw"),
+        "finit" => (true, "fninit"),
+        "fclex" => (true, "fnclex"),
+        _ => (false, mn),
+    };
+    let start: &[u8] = if wait { &[0x9b] } else { &[] };
+    let memory = |a: &mut Asm, op: u8, digit: u8, m: &Op| {
+        a.bytes(start);
+        Some(modrm(a, Code { pre: 0, w: false, op: &[op] }, Field::Ext(digit), m, Imm::None))
+    };
+    if let [m] = ops {
+        if let Some(&(_, op, digit)) = X87_MEM.iter().find(|x| x.0 == mn).filter(|_| is_mem(m)) {
+            return memory(a, op, digit, m);
+        }
+    }
+    // Arithmetic. The digits of fsub and fsubr, fdiv and fdivr are swapped when the result is not
+    // in %st: AT&T syntax has kept this mistake of an old assembler.
+    let (int, name) = match mn.strip_prefix("fi") {
+        Some(r) => (true, r),
+        None => (false, &mn[1..]),
+    };
+    let digit = |n: &str| ["add", "mul", "com", "comp", "sub", "subr", "div", "divr"].iter().position(|x| *x == n).map(|i| i as u8);
+    if let [m @ Op::Mem(_)] = ops {
+        let d = digit(name.get(..name.len().wrapping_sub(1))?)?;
+        let op = match (int, name.chars().last()?) {
+            (false, 's') => 0xd8,
+            (false, 'l') => 0xdc,
+            (true, 's') => 0xde,
+            (true, 'l') => 0xda,
+            _ => return None,
+        };
+        return memory(a, op, d, m);
+    }
+    let mut put = |b: &[u8]| {
+        a.bytes(start);
+        a.bytes(b);
+        Some(Ok(()))
+    };
+    if ops.is_empty() {
+        if let Some(&(_, b)) = X87.iter().find(|x| x.0 == mn) {
+            return put(&[0xd9, b]);
+        }
+        match mn {
+            "fninit" => return put(&[0xdb, 0xe3]),
+            "fnclex" => return put(&[0xdb, 0xe2]),
+            "fwait" => return put(&[0x9b]),
+            "fucompp" => return put(&[0xda, 0xe9]),
+            "fcompp" => return put(&[0xde, 0xd9]),
+            _ => {}
+        }
+    }
+    if let ("fnstsw", [Op::Reg(Reg { class: Class::Gp(2), num: 0 })]) = (mn, ops) {
+        return put(&[0xdf, 0xe0]);
+    }
+    if let Some(&(_, op, base)) = X87_REG.iter().find(|x| x.0 == mn) {
+        let two = mn.contains("comi") || mn.starts_with("fcmov");
+        return match ops {
+            [] if !["fld", "fst", "fstp", "ffree"].contains(&mn) && !mn.starts_with("fcmov") => put(&[op, base + 1]),
+            [i] if !two || mn.contains("comi") => match st(i) {
+                Some(i) => put(&[op, base + i]),
+                None => Some(Err(BAD.into())),
+            },
+            [i, top] if two && st(top) == Some(0) && st(i).is_some() => put(&[op, base + st(i).unwrap()]),
+            _ => Some(Err(BAD.into())),
+        };
+    }
+    if int {
+        return None;
+    }
+    let (d, pop) = match digit(name) {
+        Some(d) => (d, false),
+        None => (digit(name.strip_suffix('p')?)?, true),
+    };
+    if name.starts_with("com") {
+        return None;
+    }
+    match ops {
+        [] if pop => put(&[0xde, 0xc0 + d * 8 + 1]),
+        [i] if pop && st(i).is_some() => put(&[0xde, 0xc0 + d * 8 + st(i)?]),
+        [i] if st(i).is_some() => put(&[0xd8, 0xc0 + d * 8 + st(i)?]),
+        [s, i] if pop && st(s) == Some(0) && st(i).is_some() => put(&[0xde, 0xc0 + d * 8 + st(i)?]),
+        [i, s] if !pop && st(s) == Some(0) && st(i).is_some() => put(&[0xd8, 0xc0 + d * 8 + st(i)?]),
+        [s, i] if !pop && st(s) == Some(0) && st(i).is_some() => put(&[0xdc, 0xc0 + d * 8 + st(i)?]),
+        _ => Some(Err(BAD.into())),
+    }
 }
 
 /// movz* and movs*, where source and destination sizes differ.
