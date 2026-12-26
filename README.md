@@ -105,8 +105,8 @@ usage: vcc [options] file...
 <details>
 <summary><b>Limits</b></summary>
 
-- **C:** no variable-length arrays, `long double`, `_Atomic`, `_Complex`, thread-local variables, inline assembly or old-style function definitions
-- **Assembler:** integer and SSE2 instructions only
+- **C:** no variable-length arrays, `_Atomic`, `_Complex`, `__int128`, thread-local variables, inline assembly or `float` parameters in old-style function definitions
+- **Assembler:** integer, SSE2 and x87 instructions only
 - **Linker:** dynamic glibc executables only, no `.a` archives, no debug info
 
 </details>
