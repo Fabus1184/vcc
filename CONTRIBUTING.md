@@ -11,8 +11,8 @@ cargo build --release     # target/release/vcc
 
 ```sh
 cargo test                # offline and free; needs gcc, binutils and bwrap
-tests/table.py            # through the model: the table in the README, for about a dollar
-tests/table.py lisp -n 2 --try    # one program, twice, README untouched
+tests/table.py            # through the model: the benchmarks in the README; about $45 in total
+tests/table.py lisp -n 2 --try    # one program, twice, numbers untouched
 tests/table.py --costs    # what that has cost so far
 ```
 

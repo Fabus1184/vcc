@@ -49,24 +49,11 @@ where structs and constants are resolved already: `node->next = head` becomes
 
 ## Trust me bro benchmarks
 
-<div align="center">
-<img src="docs/doom.png" alt="A gunfight in Doom's first level, seen from behind the pistol" width="640"><br>
-<sub>Yes, it runs Doom. All 975 functions written by a language model. Levels and art: <a href="https://freedoom.github.io">Freedoom</a>.</sub>
-</div>
+<img src="docs/benchmarks.svg" alt="Correct builds, cost and time. hello: 10/10, $0.00039, 3 s. bits: 9/10, $0.017, 41 s. chess: 10/10, $0.030, 50 s. lisp: 10/10, $0.036, 44 s. cJSON: 5/5, $0.92, 153 s. zlib: 1/1, $2.71, 10 min. chibicc: 1/1, $2.89, 5 min. Doom: 1/3, $7.44, 13 min. Lua: 1/1, $9.43, 16 min." width="880">
 
-Surprisingly often. Every build is one `vcc` call with `claude-haiku-5-5`, no cherry-picking:
+[cJSON](https://github.com/DaveGamble/cJSON), [zlib](https://zlib.net), [chibicc](https://github.com/rui314/chibicc), [Doom](https://github.com/ozkl/doomgeneric) and [Lua](https://www.lua.org) are unmodified. In the two failed Doom builds, 974 and 973 of 975 functions were right.
 
-| | Functions | Right | Cost | Time | |
-|---|---:|---:|---:|---:|---|
-| [`hello`](tests/hello.c) | 1 | 10/10 | $0.00039 | 3 s | |
-| [`bits`](tests/bits.c): SHA-256, float matrices | 7 | 9/10 | $0.017 | 41 s | |
-| [`chess`](tests/chess.c): move generator | 13 | 10/10 | $0.030 | 50 s | |
-| [`lisp`](tests/lisp.c): interpreter with closures | 31 | 10/10 | $0.036 | 44 s | |
-| [cJSON](https://github.com/DaveGamble/cJSON), unmodified, proofread by `claude-sonnet-5-6` | 114 | 5/5 | $0.92 | 153 s | |
-| [zlib](https://zlib.net), unmodified, proofread by `claude-sonnet-5-6` | 155 | 1/1 | $2.71 | 10 min | |
-| [chibicc](https://github.com/rui314/chibicc), a C compiler, unmodified, proofread by `claude-sonnet-5-6` | 297 | 1/1 | $2.89 | 5 min | 🎉 after an earlier version of vcc failed |
-| [Doom](https://github.com/ozkl/doomgeneric), unmodified, proofread by `claude-sonnet-5-6` | 975 | 1/3 | $7.44 | 13 min | 🎉 after two builds with 974 and 973 functions right |
-| [Lua 5.4](https://www.lua.org), unmodified, proofread by `claude-sonnet-5-6` | 1,055 | 1/1 | $9.43 | 16 min | 🎉 after earlier versions of vcc failed |
+<img src="docs/vibes.svg" alt="Amount of vibes by compiler, without a scale: MSVC has the least, gcc and clang a bit more, vcc is off the chart." width="880">
 
 Eight more small programs in [`tests`](tests) were right 80 of 80 times.
 The prompt was improved on these programs, so your own code may do worse. Do not ship this.

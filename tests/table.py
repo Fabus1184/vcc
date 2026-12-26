@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Builds the programs in the README's table through the model and updates the table.
+"""Builds the programs in benchmarks.csv through the model, updates it and draws the README's picture of it.
 
-    tests/table.py                        everything, as often as the table says
+    tests/table.py                        everything, as often as before
     tests/table.py lisp chess -n 4        only these, four builds each
-    tests/table.py --model claude-haiku-5-5 --try    leave the README alone
+    tests/table.py --model claude-haiku-5-5 --try    change nothing
+    tests/table.py --draw                 only draw the picture again
 
 Every cost goes to costs.csv, so that `tests/table.py --costs` can add them up.
 """
@@ -11,6 +12,7 @@ import argparse, collections, concurrent.futures, csv, datetime, hashlib, io, js
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TESTS, OUT, README, COSTS = ROOT / 'tests', ROOT / 'target/table', ROOT / 'README.md', ROOT / 'costs.csv'
+TABLE, PICTURE = TESTS / 'benchmarks.csv', ROOT / 'docs/benchmarks.svg'
 # Sources that are not ours: address, folder in the archive, hash over the files used.
 BIG = {
     'cJSON': ('https://github.com/DaveGamble/cJSON/archive/refs/tags/v1.7.18.tar.gz', r'[^/]+/(cJSON\.[ch])', '21a3f4fc9ca410611885a6c54041b1277e76ac27a4e8c9fb251153ad7dcaba28'),
@@ -148,52 +150,92 @@ def money(c):
     return f'${c:.5f}' if c < .001 else f'${c:.4f}' if c < .01 else f'${c:.3f}' if c < .1 else f'${c:.2f}'
 
 
+def duration(s):
+    return f'{s / 60:.0f} min' if s > 300 else f'{s:.0f} s'
+
+
+def draw(rows, model):
+    """The README's picture, and the same numbers as its alt text."""
+    top, step, width = 116, 40, 150
+    height = top + step * len(rows) + 62
+    panels = [
+        (196, 'Correct', 'higher is better', lambda r: int(r['right']) / int(r['builds']), lambda r: f"{r['right']}/{r['builds']}"),
+        (432, 'Cost', 'lower is better', lambda r: float(r['cost']), lambda r: money(float(r['cost']))),
+        (668, 'Time', 'lower is better', lambda r: float(r['seconds']), lambda r: duration(float(r['seconds']))),
+    ]
+    out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 {height}" width="880" height="{height}" role="img" aria-label="Benchmarks of vcc: correct builds, cost and time">',
+           '<style>text{font-family:-apple-system,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif;fill:#8b949e;font-size:11.5px}.h{font-size:22px;font-weight:700;fill:#f0f6fc}.t{font-size:15px;font-weight:600;fill:#f0f6fc}.v{font-size:13px;font-weight:600;fill:#e6edf3}</style>',
+           '<defs><linearGradient id="g"><stop stop-color="#8250df"/><stop offset="1" stop-color="#a371f7"/></linearGradient></defs>',
+           f'<rect x=".5" y=".5" width="879" height="{height - 1}" rx="8" fill="#0d1117" stroke="#30363d"/>',
+           '<text x="24" y="40" class="h">State-of-the-art vibes ✨</text>']
+    for x, title, better, value, label in panels:
+        most = max(map(value, rows)) or 1
+        out.append(f'<text x="{x}" y="80" class="t">{title}</text><text x="{x}" y="97">{better}</text>')
+        for i, r in enumerate(rows):
+            y, w = top + i * step + 7, max(value(r) / most * width, 2)
+            c = min(4, w / 2)
+            if title == 'Correct':
+                out.append(f'<rect x="{x}" y="{y}" width="{width}" height="16" rx="4" fill="#21262d"/>')
+            out.append(f'<path d="M{x} {y}h{w - c:.1f}q{c:g} 0 {c:g} {c:g}v{16 - 2 * c:g}q0 {c:g} -{c:g} {c:g}h-{w - c:.1f}z" fill="url(#g)"/>')
+            out.append(f'<text x="{x + (width if title == "Correct" else w) + 8:.1f}" y="{y + 12.5}" class="v">{label(r)}</text>')
+    for i, r in enumerate(rows):
+        y, n = top + i * step, int(r['functions'])
+        out.append(f'<text x="24" y="{y + 14}" class="t">{r["name"]}{" *" if r["proofreader"] else ""}</text><text x="24" y="{y + 29}">{r["what"]}, {n:,} function{"s" * (n > 1)}</text>')
+    checkers = ', '.join(sorted({r['proofreader'] for r in rows} - {''}))
+    out.append(f'<text x="24" y="{height - 34}">Every build is one vcc call with {model}. Cost and time are means. * proofread by {checkers}.</text>')
+    out.append(f'<text x="24" y="{height - 16}">Lua and chibicc failed with earlier versions of vcc. The prompt was improved on these programs. Source: trust me bro.</text></svg>')
+    PICTURE.write_text('\n'.join(out) + '\n')
+    alt = 'Correct builds, cost and time. ' + ' '.join(f"{r['name']}: {panels[0][4](r)}, {panels[1][4](r)}, {panels[2][4](r)}." for r in rows)
+    README.write_text(re.sub(r'(<img src="docs/benchmarks.svg" alt=")[^"]*', lambda m: m[1] + alt, README.read_text()))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('names', nargs='*')
     p.add_argument('-n', type=int, help='builds of each program')
     p.add_argument('-j', type=int, default=4, help='builds at the same time')
     p.add_argument('--model', default='deepseek/deepseek-v4.1-flash-1214')
-    p.add_argument('--try', action='store_true', dest='dry', help='do not change the README')
+    p.add_argument('--try', action='store_true', dest='dry', help='do not change the numbers')
+    p.add_argument('--draw', action='store_true', help='only draw the picture again')
     p.add_argument('--need', type=int, default=0, metavar='N', help='fail with fewer than N right builds')
     p.add_argument('--costs', action='store_true', help='only show what all builds have cost')
     o, o.vcc = p.parse_known_args()
     if o.costs:
         return costs()
-    readme = README.read_text()
-    row = re.compile(r'^\| (\[`?(\w+)[^|]*) \| ([\d,]+) \| \d+/(\d+) \|[^|]*\|[^|]*\|([^|\n]*)\|$', re.M)
-    rows = {m[2]: m for m in row.finditer(readme)}
+    with open(TABLE, newline='') as f:
+        table = list(csv.DictReader(f))
+    rows = {r['name']: r for r in table}
+    if o.draw:
+        return draw(table, re.search(r'one vcc call with (\S+)\. ', PICTURE.read_text())[1] if PICTURE.exists() else o.model)
     names = o.names or list(rows)
     # Not every small program has a row.
-    if unknown := set(names) - set(rows) - {p.stem for p in TESTS.glob('*.c')}:
+    if unknown := set(names) - set(rows) - set(BIG) - {p.stem for p in TESTS.glob('*.c')}:
         sys.exit(f'unknown: {", ".join(unknown)}')
     for name in set(names) & set(BIG):
         fetch(name)
-    todo = [(name, i) for name in names for i in range(o.n or (int(rows[name][4]) if name in rows else 1))]
+    todo = [(name, i) for name in names for i in range(o.n or (int(rows[name]['builds']) if name in rows else 1))]
     done = collections.defaultdict(list)
     with concurrent.futures.ThreadPoolExecutor(o.j) as pool:
         for name, result, j in pool.map(lambda t: build(*t, o), todo):
             if result != 'lost':
                 done[name].append((result, j))
 
-    def update(m):
-        runs = done.get(m[2])
-        if not runs:
-            return m[0]
-        right = sum(r == 'right' for r, _ in runs)
+    for name, runs in done.items():
+        right = sum(result == 'right' for result, _ in runs)
         mean = lambda key: sum(j[key] for _, j in runs) / len(runs)
-        s = mean('seconds')
-        note = m[5].strip() if right < len(runs) else ''
-        return f"| {m[1]} | {len(runs[0][1]['functions']):,} | {right}/{len(runs)} | {money(mean('cost'))} | {f'{s:.0f} s' if s < 100 else f'{s / 60:.0f} min' if s > 300 else f'{s:.0f} s'} | {note + ' ' if note else ''}|"
-
-    new = row.sub(update, README.read_text())
-    print('\n'.join(m[0] for m in row.finditer(new) if m[2] in names))
+        new = {'functions': len(runs[0][1]['functions']), 'right': right, 'builds': len(runs), 'cost': f"{mean('cost'):.5f}", 'seconds': f"{mean('seconds'):.0f}"}
+        print(f"{name}: {right}/{len(runs)}, {money(mean('cost'))}, {duration(mean('seconds'))}")
+        if name in rows:
+            rows[name].update(new)
     good = sum(r == 'right' for v in done.values() for r, _ in v)
     print(good, 'of', sum(map(len, done.values())), 'right')
     costs()
     if not o.dry:
-        new = re.sub(r'(Every build is one `vcc` call with ).*?(, no cherry-picking)', rf'\1`{o.model}`\2', new)
-        README.write_text(new)
+        with open(TABLE, 'w', newline='') as f:
+            w = csv.DictWriter(f, table[0].keys(), lineterminator='\n')
+            w.writeheader()
+            w.writerows(table)
+        draw(table, o.model)
     if good < o.need:
         sys.exit(f'only {good} right, {o.need} needed')
 

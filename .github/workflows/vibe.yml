@@ -1,6 +1,6 @@
 name: Vibe check
 
-# Builds the small programs of the README's table through the model, for about $0.17.
+# Builds the small programs of tests/table.py through the model, for about $0.17.
 # Runs only for what the owner pushes to main or starts by hand. Pull requests never get here,
 # and GitHub gives no secrets to forks.
 on:

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 440" width="880" height="440" role="img" aria-label="Amount of vibes by compiler: MSVC least, gcc and clang a bit more, vcc off the chart">
+<style>text{font-family:-apple-system,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif;fill:#8b949e;font-size:12px}.h{font-size:22px;font-weight:700;fill:#f0f6fc}.t{font-size:16px;font-weight:600;fill:#f0f6fc;text-anchor:middle}</style>
+<defs><linearGradient id="g" x1="0" y1="1" x2="0" y2="0"><stop stop-color="#8250df"/><stop offset="1" stop-color="#d2a8ff"/></linearGradient><clipPath id="c"><rect x="1" y="1" width="878" height="438" rx="8"/></clipPath></defs>
+<rect x=".5" y=".5" width="879" height="439" rx="8" fill="#0d1117" stroke="#30363d"/>
+<text x="24" y="40" class="h">Vibes per compiler</text><text x="24" y="60">higher is better</text>
+<path d="M80 372V96M75 104L80 94L85 104M80 372H850" fill="none" stroke="#6e7681" stroke-width="1.5"/>
+<text transform="translate(62 236) rotate(-90)" text-anchor="middle" style="font-size:14px">vibes</text>
+<path d="M130 372v-1q0 -4 4 -4h102q4 0 4 4v1z" fill="#6e7681"/><text x="185" y="398" class="t">MSVC</text>
+<path d="M310 372v-30q0 -4 4 -4h102q4 0 4 4v30z" fill="#6e7681"/><text x="365" y="398" class="t">gcc</text>
+<path d="M490 372v-42q0 -4 4 -4h102q4 0 4 4v42z" fill="#6e7681"/><text x="545" y="398" class="t">clang</text>
+<path d="M670 372V-10H780V372z" fill="url(#g)" clip-path="url(#c)"/><text x="725" y="398" class="t">vcc</text>
+<path d="M812 54Q814.4 67.6 828 70Q814.4 72.4 812 86Q809.6 72.4 796 70Q809.6 67.6 812 54z" fill="#d2a8ff"/>
+<path d="M838 96Q839.2 102.8 846 104Q839.2 105.2 838 112Q836.8 105.2 830 104Q836.8 102.8 838 96z" fill="#a371f7"/>
+<path d="M640 108Q641.8 118.2 652 120Q641.8 121.8 640 132Q638.2 121.8 628 120Q638.2 118.2 640 108z" fill="#a371f7"/>
+<path d="M654 51Q655.0 57.0 661 58Q655.0 59.0 654 65Q653.0 59.0 647 58Q653.0 57.0 654 51z" fill="#d2a8ff"/>
+<path d="M816 181Q817.4 188.7 825 190Q817.4 191.3 816 199Q814.6 191.3 807 190Q814.6 188.7 816 181z" fill="#a371f7"/>
+<text x="24" y="424">Source: trust me bro.</text></svg>
