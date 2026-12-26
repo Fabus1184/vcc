@@ -110,7 +110,7 @@ fn asks_claude() {
     let r = vcc("claude", &["--model", "claude-haiku-5-5", "--chat"], &["frob", CUT_OFF, &returns(0)]);
     assert!(r.ok && r.asked.len() == 3, "{}", r.stderr);
     let q: Vec<serde_json::Value> = r.asked.iter().map(|a| serde_json::from_str(a).unwrap()).collect();
-    assert!(q[0]["system"].as_str().unwrap().len() > 100 && q[0]["messages"].as_array().unwrap().iter().all(|m| m["role"] != "system"));
+    assert!(q[0]["system"][0]["cache_control"]["type"] == "ephemeral" && q[0]["system"][0]["text"].as_str().unwrap().len() > 100 && q[0]["messages"].as_array().unwrap().iter().all(|m| m["role"] != "system"));
     assert!(q[0]["output_config"]["effort"] == "low" && q[2]["max_tokens"].as_u64() > q[1]["max_tokens"].as_u64());
     // Three calls of 10,000 tokens in and 2,000 out.
     assert!(r.stderr.contains("for $0.006") && format!("{}{}", r.stdout, r.stderr).contains("Hmm."), "{}{}", r.stdout, r.stderr);
@@ -231,7 +231,7 @@ fn read_request(c: &mut impl BufRead) {
 fn streams() {
     let openrouter = ": PROCESSING\n\ndata: {\"choices\":[{\"delta\":{\"reasoning\":\"Hmm.\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"xorl %eax, \"}}]}\n\n";
     let rest = "data: {\"choices\":[{\"delta\":{\"content\":\"%eax\\n jmp .Lreturn\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"cost\":0.25}}\n\ndata: [DONE]\n\n";
-    let claude = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10000,\"output_tokens\":1}}}\n\ndata: {\"type\":\"ping\"}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"xorl %eax, %eax\\n jmp .Lreturn\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2000}}\n\n";
+    let claude = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9000,\"cache_read_input_tokens\":1000,\"cache_creation_input_tokens\":0,\"output_tokens\":1}}}\n\ndata: {\"type\":\"ping\"}\n\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"xorl %eax, %eax\\n jmp .Lreturn\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2000}}\n\n";
     let overloaded = "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
     let whole = format!("{openrouter}{rest}");
     for (name, model, answers, want) in [
@@ -239,7 +239,7 @@ fn streams() {
         ("broken", "some/model", vec![(openrouter, 0), (&whole, 0)], "for $0.25"),
         ("silent", "some/model", vec![(openrouter, 4), (&whole, 0)], "for $0.25"),
         ("empty", "some/model", vec![("", 0), (&whole, 0)], "for $0.25"),
-        ("claude", "claude-haiku-5-5", vec![(overloaded, 0), (claude, 0)], "for $0.002"),
+        ("claude", "claude-haiku-5-5", vec![(overloaded, 0), (claude, 0)], "for $0.00191"),
     ] {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("retry").join(format!("stream-{name}"));
         std::fs::create_dir_all(&dir).unwrap();

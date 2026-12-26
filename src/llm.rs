@@ -36,13 +36,16 @@ pub const NOTHING: &str = "the model returned nothing";
 const OPENROUTER: &str = "https://openrouter.ai/api/v1/chat/completions";
 const ANTHROPIC: &str = "https://api.anthropic.com/v1/messages";
 
-/// Dollars per million tokens in and out: Anthropic's answers do not say what they cost.
-const CLAUDE: [(&str, f64, f64); 4] = [
-    ("claude-haiku-5-5", 0.1, 0.5),
-    ("claude-sonnet-5-6", 2.0, 10.0),
-    ("claude-opus-5-6", 4.0, 20.0),
-    ("claude-fable-5-2", 8.0, 40.0),
+/// Dollars per million tokens in, in from the prompt cache, and out: Anthropic's answers do not
+/// say what they cost.
+const CLAUDE: [(&str, f64, f64, f64); 4] = [
+    ("claude-haiku-5-5", 0.1, 0.01, 0.5),
+    ("claude-sonnet-5-6", 2.0, 0.1, 10.0),
+    ("claude-opus-5-6", 4.0, 0.2, 20.0),
+    ("claude-fable-5-2", 8.0, 0.2, 40.0),
 ];
+/// How much more a token costs that goes into the cache.
+const CACHING: f64 = 1.25;
 /// Haiku costs five times as much for questions with more tokens.
 const HAIKU_LONG: u64 = 100_000;
 
@@ -50,10 +53,12 @@ const HAIKU_LONG: u64 = 100_000;
 fn is_claude(model: &str) -> bool {
     model.starts_with("claude-")
 }
-fn claude_cost(model: &str, tokens_in: u64, tokens_out: u64) -> f64 {
-    let Some((name, i, o)) = CLAUDE.into_iter().find(|c| c.0 == model) else { return 0.0 };
+/// `tokens_in` are all of them, also those from and for the cache.
+fn claude_cost(model: &str, tokens_in: u64, cached: u64, caching: u64, tokens_out: u64) -> f64 {
+    let Some((name, i, c, o)) = CLAUDE.into_iter().find(|c| c.0 == model) else { return 0.0 };
     let long = if name.contains("haiku") && tokens_in > HAIKU_LONG { 5.0 } else { 1.0 };
-    (tokens_in as f64 * i + tokens_out as f64 * o) * long / 1e6
+    let fresh = tokens_in.saturating_sub(cached + caching);
+    ((fresh as f64 + caching as f64 * CACHING) * i + cached as f64 * c + tokens_out as f64 * o) * long / 1e6
 }
 
 /// How many calls the provider takes at once. Nobody says so beforehand, so start without a
@@ -326,7 +331,8 @@ impl Chat {
             let (system, messages): (Vec<&Value>, Vec<&Value>) = self.messages.iter().partition(|m| m["role"] == "system");
             let mut body = json!({
                 "model": self.model,
-                "system": system.iter().filter_map(|m| m["content"].as_str()).collect::<String>(),
+                // The same for every function, so only the first few pay the full price for it.
+                "system": [{"type": "text", "text": system.iter().filter_map(|m| m["content"].as_str()).collect::<String>(), "cache_control": {"type": "ephemeral"}}],
                 "messages": messages,
                 "max_tokens": self.budget,
                 "stream": true,
@@ -385,12 +391,13 @@ impl Chat {
         };
         let u = &reply["usage"];
         let count = |names: &[&str]| names.iter().filter_map(|n| u[*n].as_u64()).sum();
-        let (tokens_in, tokens_out) = (count(&["prompt_tokens", "input_tokens"]), count(&["completion_tokens", "output_tokens"]));
-        let cost = if claude { claude_cost(&self.model, tokens_in, tokens_out) } else { u["cost"].as_f64().unwrap_or(0.0) };
+        let (tokens_in, tokens_out) = (count(&["prompt_tokens", "input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]), count(&["completion_tokens", "output_tokens"]));
+        let (cached, caching) = (count(&["cache_read_input_tokens"]), count(&["cache_creation_input_tokens"]));
+        let cost = if claude { claude_cost(&self.model, tokens_in, cached, caching, tokens_out) } else { u["cost"].as_f64().unwrap_or(0.0) };
         if u.is_object() {
             self.usage += Usage { calls: 1, tokens_in, tokens_out, cost, seconds: start.elapsed().as_secs_f64() };
         }
-        info!(status, tokens_in, tokens_out, cost, seconds = tenths(start.elapsed()), "answered");
+        info!(status, tokens_in, cached, tokens_out, cost, seconds = tenths(start.elapsed()), "answered");
         let error = if reply["error"].is_null() { &reply["choices"][0]["error"] } else { &reply["error"] };
         if !error.is_null() || status != 200 {
             return Err(format!("{provider} (HTTP {status}): {}", error["message"].as_str().unwrap_or("unknown error")));
@@ -425,5 +432,18 @@ impl Chat {
             self.thoughts.push((self.messages.len() - 1, t));
         }
         Ok(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn counts_the_cache() {
+        let cost = |model, all, cached, caching, out| (super::claude_cost(model, all, cached, caching, out) * 1e9).round() / 1e9;
+        assert_eq!(cost("claude-sonnet-5-6", 3000, 0, 0, 200), 0.008);
+        assert_eq!(cost("claude-sonnet-5-6", 3000, 0, 1000, 200), 0.0085);
+        assert_eq!(cost("claude-sonnet-5-6", 3000, 1000, 0, 200), 0.0061);
+        // What comes from the cache counts for the limit too.
+        assert_eq!(cost("claude-haiku-5-5", 100_001, 1000, 0, 0), 0.0495505);
     }
 }
