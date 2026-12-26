@@ -40,6 +40,8 @@ const HELP: &str = "usage: vcc [options] file...
   --proofreader ID
                 another model for proofreading, with at least medium
                 effort (or $VCC_PROOFREADER)
+  --fallback ID another model for functions the model refuses to compile
+                (or $VCC_FALLBACK)
   --effort E    how hard the model thinks: none, low (default), medium, high
   --json        report on stdout as JSON, for other tools
   -O LEVEL      passed on to the model: -O0 (default), -O1, -O2, -O3, -Os, ...
@@ -66,6 +68,7 @@ struct Opts {
     cache: bool,
     yolo: bool,
     proofreader: Option<String>,
+    fallback: Option<String>,
     test: Option<String>,
     model: String,
     effort: String,
@@ -74,7 +77,8 @@ struct Opts {
 }
 
 fn parse_args() -> Res<Option<Opts>> {
-    let mut o = Opts { proofreader: std::env::var("VCC_PROOFREADER").ok().filter(|m| !m.is_empty()), model: std::env::var("VCC_MODEL").unwrap_or(llm::MODEL.into()), effort: "low".into(), level: "-O0".into(), ..Default::default() };
+    let model = |name: &str| std::env::var(name).ok().filter(|m| !m.is_empty());
+    let mut o = Opts { proofreader: model("VCC_PROOFREADER"), fallback: model("VCC_FALLBACK"), model: std::env::var("VCC_MODEL").unwrap_or(llm::MODEL.into()), effort: "low".into(), level: "-O0".into(), ..Default::default() };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = |joined: &str| if joined.is_empty() { args.next().ok_or(format!("{a} needs a value")) } else { Ok(joined.to_string()) };
@@ -91,6 +95,7 @@ fn parse_args() -> Res<Option<Opts>> {
             "--low" => o.low = true,
             "--yolo" => o.yolo = true,
             "--proofreader" => o.proofreader = Some(value("")?),
+            "--fallback" => o.fallback = Some(value("")?),
             "--cache" => o.cache = true,
             "--test" => o.test = Some(value("")?),
             "--model" => o.model = value("")?,
@@ -202,14 +207,20 @@ fn build(o: &Opts, units: &mut Vec<Unit>, jobs: &mut Vec<Job>) -> Res<()> {
             let chat = llm::Chat {
                 model: o.model.clone(),
                 effort: o.effort.clone(),
-                key: llm::api_key(&o.model).and_then(|k| proofreader.as_deref().map_or(Ok(k.clone()), |p| llm::api_key(p).map(|_| k)))?,
+                key: {
+                    // Better a missing key now than in the middle of the build.
+                    for m in proofreader.iter().chain(&o.fallback) {
+                        llm::api_key(m)?;
+                    }
+                    llm::api_key(&o.model)?
+                },
                 messages: vec![],
                 thoughts: vec![],
                 usage: Default::default(),
                 budget: llm::budget(task.lines),
                 hasty: false,
             };
-            jobs.push(Job::new(f, task, chat, o.verbose, proofreader.clone()));
+            jobs.push(Job::new(f, task, chat, o.verbose, proofreader.clone(), o.fallback.clone()));
         }
         units.push(Unit { file: f.clone(), data: module.data, jobs: first..jobs.len() });
     }
@@ -321,7 +332,7 @@ fn main() -> ExitCode {
     let start = std::time::Instant::now();
     let (mut units, mut jobs) = (vec![], vec![]);
     let _build = info_span!("build").entered();
-    info!(files = o.files.len(), model = o.model, effort = o.effort, level = o.level, proofreader = if o.yolo { "nobody" } else { o.proofreader.as_deref().unwrap_or(&o.model) }, cache = o.cache, "started");
+    info!(files = o.files.len(), model = o.model, effort = o.effort, level = o.level, proofreader = if o.yolo { "nobody" } else { o.proofreader.as_deref().unwrap_or(&o.model) }, fallback = o.fallback, cache = o.cache, "started");
     let result = build(&o, &mut units, &mut jobs);
     if o.chat {
         jobs.iter().for_each(|j| ui::say(&ui::headings(&format!("===== {}: {} =====\n{}", j.file, j.task.name, j.chat.transcript()), ui::err)));

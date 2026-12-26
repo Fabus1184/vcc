@@ -114,7 +114,7 @@ pub fn load_dotenv() {
         let Some((name, value)) = l.strip_prefix("export ").unwrap_or(l).split_once('=') else { continue };
         let (name, value) = (name.trim(), value.trim());
         let bare = ['"', '\''].iter().find_map(|&q| value.strip_prefix(q)?.strip_suffix(q)).unwrap_or(value);
-        if ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "VCC_MODEL", "VCC_PROOFREADER", "VCC_LOG"].contains(&name) && std::env::var_os(name).is_none() {
+        if ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "VCC_MODEL", "VCC_PROOFREADER", "VCC_FALLBACK", "VCC_LOG"].contains(&name) && std::env::var_os(name).is_none() {
             std::env::set_var(name, bare);
         }
     }

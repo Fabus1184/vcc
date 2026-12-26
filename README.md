@@ -92,6 +92,8 @@ usage: vcc [options] file...
   --proofreader ID
                 another model for proofreading, with at least medium
                 effort (or $VCC_PROOFREADER)
+  --fallback ID another model for functions the model refuses to compile
+                (or $VCC_FALLBACK)
   --effort E    how hard the model thinks: none, low (default), medium, high
   --json        report on stdout as JSON, for other tools
   -O LEVEL      passed on to the model: -O0 (default), -O1, -O2, -O3, -Os, ...

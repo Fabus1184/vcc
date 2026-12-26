@@ -347,13 +347,20 @@ fn starts_over_when_stuck() {
 }
 
 #[test]
-fn asks_the_other_model_after_a_refusal() {
-    let other = ["--proofreader", "claude-sonnet-5-6"];
-    let r = vcc("proofread-refused", &other, &[REFUSAL, &returns(0), "correct"]);
-    assert!(r.ok && r.asked.len() == 3 && r.asked[1].contains("claude-sonnet-5-6"), "{}", r.stderr);
-    let r = vcc("proofread-refused-twice", &other, &[REFUSAL, REFUSAL]);
-    assert!(!r.ok && r.asked.len() == 2 && r.stderr.contains("refuses to compile"), "{}", r.stderr);
-    let r = vcc("refused", &[], &[REFUSAL]);
+fn asks_the_fallback_model_after_a_refusal() {
+    // Here the other way round: the fake Claude refuses, or the fake OpenRouter does.
+    for (model, fallback) in [("claude-haiku-5-5", "some/model"), ("some/model", "claude-haiku-5-5")] {
+        let args = ["--model", model, "--fallback", fallback];
+        let r = vcc("refused", &args, &[REFUSAL, "frob", &returns(0)]);
+        let models: Vec<bool> = r.asked.iter().map(|a| serde_json::from_str::<serde_json::Value>(a).unwrap()["model"] == fallback).collect();
+        assert!(r.ok && models == [false, true, true], "{models:?} {}", r.stderr);
+        let r = vcc("refused-twice", &args, &[REFUSAL, REFUSAL]);
+        assert!(!r.ok && r.asked.len() == 2 && r.stderr.contains("refuses to compile"), "{}", r.stderr);
+    }
+    // Still proofread, by the one who was asked to.
+    let r = vcc("proofread-refused", &["--fallback", "some/model", "--proofreader", "claude-sonnet-5-6"], &[REFUSAL, &returns(0), "correct"]);
+    assert!(r.ok && r.asked.len() == 3 && r.asked[2].contains("claude-sonnet-5-6"), "{}", r.stderr);
+    let r = vcc("refused-alone", &[], &[REFUSAL]);
     assert!(!r.ok && r.asked.len() == 1 && r.stderr.contains("refuses to compile"), "{}", r.stderr);
 }
 

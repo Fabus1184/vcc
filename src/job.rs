@@ -31,6 +31,8 @@ pub struct Job {
     pub verbose: bool,
     /// The model that proofreads the code, if any.
     pub proofreader: Option<String>,
+    /// Who gets the functions that the model refuses.
+    pub fallback: Option<String>,
     /// Whether all attempts were rejected.
     stuck: bool,
 }
@@ -38,10 +40,10 @@ pub struct Job {
 const PROOFREAD: &str = "Go through the C statement by statement and compare: is every statement there, are all loads and offsets right, is every register still valid where it is used, are widths, signs and conditions right? Harmless differences are fine. If the program behaves exactly as the C says, answer with the single word: correct\nOtherwise describe each mistake in one line, with the instruction that is wrong.";
 
 impl Job {
-    pub fn new(file: &str, task: Task, mut chat: Chat, verbose: bool, proofreader: Option<String>) -> Job {
+    pub fn new(file: &str, task: Task, mut chat: Chat, verbose: bool, proofreader: Option<String>, fallback: Option<String>) -> Job {
         chat.say("system", llm::SYSTEM);
         chat.say("user", &task.prompt);
-        Job { file: file.into(), task, chat, asm: String::new(), reply: String::new(), cached: false, blames_source: None, verbose, proofreader, stuck: false }
+        Job { file: file.into(), task, chat, asm: String::new(), reply: String::new(), cached: false, blames_source: None, verbose, proofreader, fallback, stuck: false }
     }
 
     fn fail<T>(&self, m: &str) -> Res<T> {
@@ -90,13 +92,13 @@ impl Job {
                     tries += 1;
                     continue;
                 }
-                // One other model may see it differently; its word is final.
-                Err(e) if e == llm::REFUSED && self.asm.is_empty() && self.proofreader.as_ref().is_some_and(|p| *p != self.chat.model) => {
-                    let other = self.chat.fresh(self.proofreader.as_ref().unwrap())?;
+                // Only once: if the fallback refuses too, that is final.
+                Err(e) if e == llm::REFUSED && self.asm.is_empty() && self.fallback.is_some() => {
+                    let other = self.chat.fresh(&self.fallback.take().unwrap())?;
                     if self.verbose {
                         ui::say(&format!("{} {}: asking {} about `{}': {e}", ui::err(ui::YELLOW, "↻"), self.file, other.model, self.task.name));
                     }
-                    warn!(why = e, model = other.model, "asking the other model");
+                    warn!(why = e, model = other.model, "asking the fallback model");
                     (self.chat.model, self.chat.key) = (other.model, other.key);
                     continue;
                 }
