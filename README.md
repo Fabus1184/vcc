@@ -65,7 +65,7 @@ Surprisingly often. Every build is one `vcc` call with `claude-haiku-5-5`, no ch
 | [`calc`](tests/calc.c): parser, hash table | 13 | 10/10 | $0.020 | 33 s | |
 | [`chess`](tests/chess.c): move generator | 13 | 10/10 | $0.030 | 50 s | |
 | [`lisp`](tests/lisp.c): interpreter with closures | 31 | 10/10 | $0.036 | 44 s | |
-| [cJSON](https://github.com/DaveGamble/cJSON), unmodified | 114 | 3/5 | $0.17 | 195 s | 🐛 crashes |
+| [cJSON](https://github.com/DaveGamble/cJSON), unmodified, proofread by `claude-sonnet-5-6` | 114 | 5/5 | $0.92 | 153 s | |
 | [Lua 5.4](https://www.lua.org), unmodified, proofread by `claude-sonnet-5-6` | 1,055 | 1/1 | $9.43 | 16 min | 🎉 after earlier versions of vcc failed |
 
 The prompt was improved on these programs, so your own code may do worse. Do not ship this.
