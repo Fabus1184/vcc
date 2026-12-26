@@ -49,6 +49,11 @@ where structs and constants are resolved already: `node->next = head` becomes
 
 ## Trust me bro benchmarks
 
+<div align="center">
+<img src="docs/doom.png" alt="A gunfight in Doom's first level, seen from behind the pistol" width="640"><br>
+<sub>Yes, it runs Doom. All 975 functions written by a language model. Levels and art: <a href="https://freedoom.github.io">Freedoom</a>.</sub>
+</div>
+
 Surprisingly often. Every build is one `vcc` call with `claude-haiku-5-5`, no cherry-picking:
 
 | | Functions | Right | Cost | Time | |
@@ -60,7 +65,7 @@ Surprisingly often. Every build is one `vcc` call with `claude-haiku-5-5`, no ch
 | [cJSON](https://github.com/DaveGamble/cJSON), unmodified, proofread by `claude-sonnet-5-6` | 114 | 5/5 | $0.92 | 153 s | |
 | [zlib](https://zlib.net), unmodified, proofread by `claude-sonnet-5-6` | 155 | 1/1 | $2.71 | 10 min | |
 | [chibicc](https://github.com/rui314/chibicc), a C compiler, unmodified, proofread by `claude-sonnet-5-6` | 297 | 1/1 | $2.89 | 5 min | 🎉 after an earlier version of vcc failed |
-| [Doom](https://github.com/ozkl/doomgeneric), unmodified, proofread by `claude-sonnet-5-6` | 975 | 0/2 | $7.37 | 13 min | 😭 974 and 973 functions right |
+| [Doom](https://github.com/ozkl/doomgeneric), unmodified, proofread by `claude-sonnet-5-6` | 975 | 1/3 | $7.44 | 13 min | 🎉 after two builds with 974 and 973 functions right |
 | [Lua 5.4](https://www.lua.org), unmodified, proofread by `claude-sonnet-5-6` | 1,055 | 1/1 | $9.43 | 16 min | 🎉 after earlier versions of vcc failed |
 
 Eight more small programs in [`tests`](tests) were right 80 of 80 times.
