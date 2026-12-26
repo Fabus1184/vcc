@@ -157,7 +157,7 @@ def duration(s):
 def draw(rows, model):
     """The README's picture, and the same numbers as its alt text."""
     top, step, width = 116, 40, 150
-    height = top + step * len(rows) + 62
+    height = top + step * len(rows) + 46
     panels = [
         (196, 'Correct', 'higher is better', lambda r: int(r['right']) / int(r['builds']), lambda r: f"{r['right']}/{r['builds']}"),
         (432, 'Cost', 'lower is better', lambda r: float(r['cost']), lambda r: money(float(r['cost']))),
@@ -182,8 +182,7 @@ def draw(rows, model):
         y, n = top + i * step, int(r['functions'])
         out.append(f'<text x="24" y="{y + 14}" class="t">{r["name"]}{" *" if r["proofreader"] else ""}</text><text x="24" y="{y + 29}">{r["what"]}, {n:,} function{"s" * (n > 1)}</text>')
     checkers = ', '.join(sorted({r['proofreader'] for r in rows} - {''}))
-    out.append(f'<text x="24" y="{height - 34}">Every build is one vcc call with {model}. Cost and time are means. * proofread by {checkers}.</text>')
-    out.append(f'<text x="24" y="{height - 16}">Lua and chibicc failed with earlier versions of vcc. The prompt was improved on these programs. Source: trust me bro.</text></svg>')
+    out.append(f'<text x="24" y="{height - 20}"><tspan class="model">{model}</tspan>, * with {checkers} proofreading</text></svg>')
     PICTURE.write_text('\n'.join(out) + '\n')
     alt = 'Correct builds, cost and time. ' + ' '.join(f"{r['name']}: {panels[0][4](r)}, {panels[1][4](r)}, {panels[2][4](r)}." for r in rows)
     README.write_text(re.sub(r'(<img src="docs/benchmarks.svg" alt=")[^"]*', lambda m: m[1] + alt, README.read_text()))
@@ -206,7 +205,7 @@ def main():
         table = list(csv.DictReader(f))
     rows = {r['name']: r for r in table}
     if o.draw:
-        return draw(table, re.search(r'one vcc call with (\S+)\. ', PICTURE.read_text())[1] if PICTURE.exists() else o.model)
+        return draw(table, re.search(r'class="model">([^<]+)', PICTURE.read_text())[1] if PICTURE.exists() else o.model)
     names = o.names or list(rows)
     # Not every small program has a row.
     if unknown := set(names) - set(rows) - set(BIG) - {p.stem for p in TESTS.glob('*.c')}:

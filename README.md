@@ -56,7 +56,7 @@ where structs and constants are resolved already: `node->next = head` becomes
 <img src="docs/vibes.svg" alt="Amount of vibes by compiler, without a scale: MSVC has the least, gcc and clang a bit more, vcc is off the chart." width="880">
 
 Eight more small programs in [`tests`](tests) were right 80 of 80 times.
-The prompt was improved on these programs, so your own code may do worse. Do not ship this.
+vcc was developed with these programs as its tests, and Lua and chibicc failed with earlier versions, so your own code may do worse. Do not ship this.
 
 ## Usage
 
